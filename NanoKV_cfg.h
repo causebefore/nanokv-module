@@ -1,7 +1,7 @@
 /**
  * @file NanoKV_cfg.h
  * @brief NanoKV 配置文件
- * @note 所有可配置参数：键值长度、缓存、GC策略、TLV保留策略
+ * @note 所有可配置参数：键值长度、缓存、GC策略
  */
 
 #ifndef __NANOKV_CFG_H
@@ -10,6 +10,9 @@
 /* 键值长度配置 */
 #define NKV_MAX_KEY_LEN   16  /* 最大键名长度(字节)，建议8-16 */
 #define NKV_MAX_VALUE_LEN 255 /* 最大值长度(字节)，受限于uint8_t */
+
+/* 遍历配置 */
+#define NKV_FOREACH_MAX_KEYS 64 /* nkv_foreach 最大追踪键数量 */
 
 /* 版本自动更新配置 */
 #define NKV_SETTING_VER 1 /* 配置版本号，增加新默认参数时需递增此值 */
@@ -23,13 +26,15 @@
 #define NKV_GC_ENTRIES_PER_WRITE 2  /* 每次写入后迁移的条目数，建议1-4 */
 #define NKV_GC_THRESHOLD_PERCENT 70 /* GC触发阈值(使用率%)，建议60-80 */
 
-/* TLV保留策略配置 */
-#define NKV_TLV_RETENTION_ENABLE 1 /* 启用TLV保留策略：0=禁用, 1=启用 */
-#define NKV_TLV_RETENTION_MAX    8 /* TLV保留策略表最大条目数 */
-
 /* 可靠性增强配置 */
 #define NKV_VERIFY_ON_READ      1 /* 读取时CRC校验：0=禁用, 1=启用 */
 #define NKV_CLEAN_DIRTY_ON_BOOT 1 /* 启动时清理WRITING状态的脏数据：0=禁用, 1=启用 */
+#define NKV_SKIP_UNCHANGED      1 /* 值未变化时跳过写入：0=禁用, 1=启用 */
+
+/* 命名空间配置 */
+#define NKV_NS_ENABLE    1   /* 启用命名空间：0=禁用, 1=启用 */
+#define NKV_NS_SEPARATOR ':' /* 命名空间分隔符 */
+#define NKV_NS_MAX_LEN   8   /* 命名空间最大长度 */
 
 /* 打印调试配置 */
 #define NKV_DEBUG_ENABLE 1

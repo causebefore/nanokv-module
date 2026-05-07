@@ -1,12 +1,11 @@
 ﻿/**
  * @file NanoKV.c
- * @brief NanoKV - 轻量级KV/TLV存储实现
- * @version 3.0
- * @date 2026-01-18
+ * @brief NanoKV - 轻量级嵌入式KV存储实现
+ * @version 4.0
+ * @date 2026-03-15
  *
  * @details 核心功能：
  * - KV存储：键值对存储，支持默认值回退
- * - TLV存储：类型-长度-值存储，支持历史记录和保留策略
  * - LFU缓存：加速热点数据读取，可配置缓存大小
  * - 增量GC：分摊垃圾回收开销，避免长时间阻塞
  * - 掉电安全：WRITING→VALID状态机保护数据完整性
@@ -19,8 +18,12 @@
 
 /* ==================== 内部实例与辅助宏 ==================== */
 static nkv_instance_t g_nkv = {0};
-static void           nkv_sync_version(void);
-static nkv_err_t      update_entry_state(uint32_t addr, uint16_t state);
+
+/* 前向声明 */
+static void      nkv_sync_version(void);
+static nkv_err_t update_entry_state(uint32_t addr, uint16_t state);
+static nkv_err_t storage_append_entry(const uint8_t* buf, uint32_t size);
+static nkv_err_t storage_ensure_space(uint32_t needed);
 
 #define NKV_VER_KEY "__nkv_ver__"
 
@@ -30,32 +33,10 @@ static nkv_err_t      update_entry_state(uint32_t addr, uint16_t state);
 #define PREV_SECTOR(c, o) (((c) + g_nkv.flash.sector_count - (o)) % g_nkv.flash.sector_count)
 #define ENTRY_SIZE(e)     ALIGN(NKV_HEADER_SIZE + (e).key_len + (e).val_len + NKV_CRC_SIZE)
 #define MAX_ENTRY_SIZE    (NKV_HEADER_SIZE + NKV_MAX_KEY_LEN + NKV_MAX_VALUE_LEN + NKV_CRC_SIZE + 32)
+#define ENTRY_VALID(e)    ((e).key_len > 0 && (e).key_len <= NKV_MAX_KEY_LEN && (e).val_len <= NKV_MAX_VALUE_LEN)
 
-/* ==================== TLV保留策略 ==================== */
-#if NKV_TLV_RETENTION_ENABLE
-typedef struct
-{
-    uint8_t  type;
-    uint16_t keep_count;
-} tlv_retention_t;
+/* ==================== 第1层：Flash 辅助 ==================== */
 
-typedef struct
-{
-    uint8_t  type;
-    uint32_t threshold;
-} tlv_keep_info_t;
-
-static tlv_retention_t g_tlv_retention[NKV_TLV_RETENTION_MAX];
-static uint8_t         g_tlv_retention_count = 0;
-static tlv_keep_info_t g_tlv_keep_info[NKV_TLV_RETENTION_MAX];
-static uint8_t         g_tlv_keep_info_count = 0;
-#endif
-
-/* TLV默认值表 */
-static const nkv_tlv_default_t* g_tlv_defaults      = NULL;
-static uint16_t                 g_tlv_default_count = 0;
-
-/* ==================== CRC16计算 ==================== */
 /* 计算MODBUS CRC16校验值 */
 static uint16_t calc_crc16(const uint8_t* data, uint32_t len)
 {
@@ -69,7 +50,6 @@ static uint16_t calc_crc16(const uint8_t* data, uint32_t len)
     return crc;
 }
 
-/* ==================== 位图操作 ==================== */
 /* 计算键哈希值(用于GC加速) */
 static uint8_t hash_key(const char* key, uint8_t len)
 {
@@ -112,6 +92,80 @@ static uint8_t nkv_is_erased(uint32_t addr, uint32_t size)
     return 1;
 }
 
+/* ==================== 第2层：Record 编解码 ==================== */
+
+/**
+ * @brief 将 key+value 编码为 Flash 条目格式（WRITING 状态）
+ * @param buf 输出缓冲区（至少 MAX_ENTRY_SIZE 字节）
+ * @param key 键名
+ * @param key_len 键长度
+ * @param val 值数据（可为 NULL，此时 val_len 须为 0）
+ * @param val_len 值长度
+ * @return 对齐后的条目总大小（字节）
+ */
+uint32_t nkv_record_encode(uint8_t* buf, const char* key, uint8_t key_len, const void* val, uint8_t val_len)
+{
+    uint32_t     entry_size = ALIGN(NKV_HEADER_SIZE + key_len + val_len + NKV_CRC_SIZE);
+    nkv_entry_t* entry      = (nkv_entry_t*) buf;
+
+    memset(buf, 0xFF, entry_size);
+    entry->state    = NKV_STATE_WRITING;
+    entry->key_len  = key_len;
+    entry->val_len  = val_len;
+    entry->key_hash = hash_key(key, key_len);
+    entry->reserved = 0xFF;
+
+    memcpy(buf + NKV_HEADER_SIZE, key, key_len);
+    if (val_len > 0 && val)
+        memcpy(buf + NKV_HEADER_SIZE + key_len, val, val_len);
+
+    uint16_t crc = calc_crc16(buf + NKV_HEADER_SIZE, key_len + val_len);
+    memcpy(buf + NKV_HEADER_SIZE + key_len + val_len, &crc, NKV_CRC_SIZE);
+
+    return entry_size;
+}
+
+/**
+ * @brief 从 Flash 读取条目的 value 部分（含可选 CRC 校验）
+ * @param addr 条目在 Flash 中的起始地址
+ * @param entry 已读取的条目头
+ * @param buf 输出缓冲区
+ * @param size 缓冲区大小
+ * @param out_len 实际读取的长度（可为 NULL）
+ * @return NKV_OK / NKV_ERR_CRC / NKV_ERR_FLASH
+ */
+nkv_err_t nkv_record_read_value(uint32_t addr, const nkv_entry_t* entry, void* buf, uint8_t size, uint8_t* out_len)
+{
+#if NKV_VERIFY_ON_READ
+    static uint8_t verify_buf[NKV_MAX_KEY_LEN + NKV_MAX_VALUE_LEN];
+    uint16_t       data_len = entry->key_len + entry->val_len;
+    uint16_t       stored_crc, computed_crc;
+
+    if (g_nkv.flash.read(addr + NKV_HEADER_SIZE, verify_buf, data_len) != 0)
+        return NKV_ERR_FLASH;
+    if (g_nkv.flash.read(addr + NKV_HEADER_SIZE + data_len, (uint8_t*) &stored_crc, NKV_CRC_SIZE) != 0)
+        return NKV_ERR_FLASH;
+
+    computed_crc = calc_crc16(verify_buf, data_len);
+    if (computed_crc != stored_crc)
+        return NKV_ERR_CRC;
+
+    uint8_t len = (entry->val_len < size) ? entry->val_len : size;
+    memcpy(buf, verify_buf + entry->key_len, len);
+    if (out_len)
+        *out_len = len;
+#else
+    uint8_t len = (entry->val_len < size) ? entry->val_len : size;
+    if (g_nkv.flash.read(addr + NKV_HEADER_SIZE + entry->key_len, buf, len) != 0)
+        return NKV_ERR_FLASH;
+    if (out_len)
+        *out_len = len;
+#endif
+    return NKV_OK;
+}
+
+/* ==================== 第3层：存储管理 — 位图辅助 ==================== */
+
 static inline void bitmap_set(uint8_t* bmp, uint8_t idx)
 {
     bmp[idx >> 3] |= (1 << (idx & 7));
@@ -122,7 +176,7 @@ static inline uint8_t bitmap_test(const uint8_t* bmp, uint8_t idx)
     return (bmp[idx >> 3] >> (idx & 7)) & 1;
 }
 
-/* ==================== 缓存实现 ==================== */
+/* ==================== 缓存层 ==================== */
 #if NKV_CACHE_ENABLE
 /* 查找缓存中的键 */
 static nkv_cache_entry_t* cache_find(const char* key)
@@ -207,18 +261,13 @@ static void cache_remove(const char* key)
 }
 #endif
 
-/* ==================== 条目匹配器 ==================== */
+/* ==================== 第3层：存储管理 — 索引与扇区操作 ==================== */
 typedef struct
 {
     const char* key;
     uint8_t     key_len;
     uint8_t     key_hash; /* 预计算的哈希值 */
 } kv_match_ctx_t;
-
-typedef struct
-{
-    uint8_t type;
-} tlv_match_ctx_t;
 
 /* KV键匹配器（哈希加速） */
 static uint8_t kv_matcher(const nkv_entry_t* entry, uint32_t addr, void* ctx)
@@ -236,25 +285,12 @@ static uint8_t kv_matcher(const nkv_entry_t* entry, uint32_t addr, void* ctx)
 
     /* 哈希匹配，需要精确比较键 */
     char tmp[NKV_MAX_KEY_LEN];
-    g_nkv.flash.read(addr + NKV_HEADER_SIZE, (uint8_t*) tmp, c->key_len);
+    if (g_nkv.flash.read(addr + NKV_HEADER_SIZE, (uint8_t*) tmp, c->key_len) != 0)
+        return 0;
     return (memcmp(tmp, c->key, c->key_len) == 0);
 }
 
-/* TLV类型匹配器 */
-static uint8_t tlv_matcher(const nkv_entry_t* entry, uint32_t addr, void* ctx)
-{
-    if ((entry->state != NKV_STATE_VALID && entry->state != NKV_STATE_PRE_DEL) || entry->key_len != 0 ||
-        entry->val_len == 0)
-        return 0;
-
-    tlv_match_ctx_t* c = (tlv_match_ctx_t*) ctx;
-    uint8_t          type;
-    if (g_nkv.flash.read(addr + NKV_HEADER_SIZE, &type, 1) != 0)
-        return 0;
-    return (type == c->type);
-}
-
-/* ==================== 扇区操作 ==================== */
+/* 扇区操作 */
 /* 读取扇区头 */
 static int read_sector_hdr(uint8_t idx, nkv_sector_hdr_t* hdr)
 {
@@ -275,32 +311,7 @@ static uint32_t scan_write_offset(uint8_t idx)
 {
     uint32_t sector      = SECTOR_ADDR(idx);
     uint32_t sector_size = g_nkv.flash.sector_size;
-    uint32_t low         = ALIGNED_HDR_SIZE;
-    uint32_t high        = sector_size;
 
-    /*
-     * 快速探测：二分查找第一个连续 0xFF 的区域 (约 256 字节)
-     * 这可以帮助我们快速跳过大部分已写区域，定位到空闲区边界。
-     */
-    const uint32_t probe_size = 256;
-    while (high - low > probe_size)
-    {
-        uint32_t mid = low + ((high - low) / 2);
-        mid          = ALIGN(mid);
-        if (nkv_is_erased(sector + mid, probe_size))
-        {
-            high = mid;
-        }
-        else
-        {
-            low = mid + probe_size;
-        }
-    }
-
-    /*
-     * 线性扫描以精确确定写偏移。
-     * 由于 KV 是变长链接且没有 Sync Word，必须从头扫描以保证正确性。
-     */
     uint32_t offset = ALIGNED_HDR_SIZE;
     while (offset <= sector_size - ALIGN(NKV_HEADER_SIZE))
     {
@@ -321,12 +332,24 @@ static uint32_t scan_write_offset(uint8_t idx)
         /* 掉电恢复：清理 WRITING 状态的脏数据（写入中掉电的不完整条目） */
         if (entry.state == NKV_STATE_WRITING)
         {
-            update_entry_state(sector + offset, NKV_STATE_DELETED);
+            nkv_err_t ret = update_entry_state(sector + offset, NKV_STATE_DELETED);
+            if (ret != NKV_OK)
+                break;
         }
 #endif
 
+        /* 校验条目字段合法性 */
+        if (!ENTRY_VALID(entry))
+        {
+            NKV_LOG_E("scan: invalid entry at offset %u (key_len=%u, val_len=%u)",
+                      offset,
+                      entry.key_len,
+                      entry.val_len);
+            break;
+        }
+
         uint32_t entry_sz = ENTRY_SIZE(entry);
-        if (entry_sz < ALIGN(NKV_HEADER_SIZE + NKV_CRC_SIZE)) /* 异常条目大小 */
+        if (entry_sz < ALIGN(NKV_HEADER_SIZE + NKV_CRC_SIZE) || offset + entry_sz > sector_size)
             break;
 
         offset += entry_sz;
@@ -350,6 +373,13 @@ static uint32_t find_in_sector(uint8_t idx, uint8_t (*matcher)(const nkv_entry_t
         if (entry.state == NKV_STATE_ERASED)
             break;
 
+        if (!ENTRY_VALID(entry))
+            break;
+
+        uint32_t entry_size = ENTRY_SIZE(entry);
+        if (offset + entry_size > g_nkv.flash.sector_size)
+            break;
+
         uint32_t addr = sector + offset;
         if (matcher(&entry, addr, ctx))
         {
@@ -357,7 +387,7 @@ static uint32_t find_in_sector(uint8_t idx, uint8_t (*matcher)(const nkv_entry_t
             if (out)
                 *out = entry;
         }
-        offset += ENTRY_SIZE(entry);
+        offset += entry_size;
     }
     return found;
 }
@@ -395,6 +425,7 @@ static nkv_err_t switch_to_sector(uint8_t idx)
     {
         if (g_nkv.flash.erase(addr) != 0)
             return NKV_ERR_FLASH;
+        g_nkv.erase_count[idx]++; /* 擦除成功，递增计数 */
     }
 
     nkv_sector_hdr_t hdr     = {.magic = NKV_MAGIC, .seq = g_nkv.sector_seq + 1};
@@ -431,95 +462,68 @@ static nkv_err_t switch_to_next_sector(void)
     return switch_to_sector((g_nkv.active_sector + 1) % g_nkv.flash.sector_count);
 }
 
-/* ==================== 条目迁移 ==================== */
-#if NKV_TLV_RETENTION_ENABLE
-static void clear_tlv_keep_info(void)
-{
-    g_tlv_keep_info_count = 0;
-}
-
-/* 计算TLV保留阈值 */
-static uint32_t find_tlv_keep_threshold(uint8_t type, uint16_t keep)
-{
-    nkv_tlv_history_t hist[32];
-    uint8_t           count = 0;
-
-    nkv_tlv_get_history(type, hist, 32, &count);
-    if (count == 0 || count <= keep)
-        return 0;
-
-    return hist[keep].flash_addr - NKV_HEADER_SIZE - 1;
-}
-
-/* 准备所有TLV保留阈值 */
-static void prepare_tlv_keep_info(void)
-{
-    clear_tlv_keep_info();
-    for (uint8_t i = 0; i < g_tlv_retention_count && g_tlv_keep_info_count < NKV_TLV_RETENTION_MAX; i++)
-    {
-        if (g_tlv_retention[i].keep_count == 0)
-            continue;
-        g_tlv_keep_info[g_tlv_keep_info_count].type = g_tlv_retention[i].type;
-        g_tlv_keep_info[g_tlv_keep_info_count].threshold =
-            find_tlv_keep_threshold(g_tlv_retention[i].type, g_tlv_retention[i].keep_count);
-        g_tlv_keep_info_count++;
-    }
-}
-
-/* 检查TLV是否应迁移 */
-static uint8_t should_migrate_tlv(uint8_t type, uint32_t addr)
-{
-    for (uint8_t i = 0; i < g_tlv_keep_info_count; i++)
-    {
-        if (g_tlv_keep_info[i].type == type)
-        {
-            if (g_tlv_keep_info[i].threshold == 0)
-                return 1;
-            return (addr >= g_tlv_keep_info[i].threshold);
-        }
-    }
-    return 1;
-}
-#endif
-
-/* 迁移条目 */
+/* 迁移条目：从源地址读取原始记录，通过 storage_append_entry 写入目标扇区 */
 static nkv_err_t migrate_entry(uint32_t src, const nkv_entry_t* entry)
 {
     static uint8_t buf[MAX_ENTRY_SIZE];
     uint32_t       size = ENTRY_SIZE(*entry);
 
-    if (g_nkv.write_offset + size > g_nkv.flash.sector_size)
-        return NKV_ERR_NO_SPACE;
+    if (!ENTRY_VALID(*entry) || size > MAX_ENTRY_SIZE)
+        return NKV_ERR_INVALID;
+
     if (g_nkv.flash.read(src, buf, size) != 0)
         return NKV_ERR_FLASH;
 
-    uint32_t dest = SECTOR_ADDR(g_nkv.active_sector) + g_nkv.write_offset;
-    if (g_nkv.flash.write(dest, buf, size) != 0)
-        return NKV_ERR_FLASH;
+    /* 重置状态为 WRITING（源条目可能是 VALID） */
+    uint16_t* state_ptr = (uint16_t*) buf;
+    *state_ptr          = NKV_STATE_WRITING;
 
-    g_nkv.write_offset += size;
-    return NKV_OK;
+    return storage_append_entry(buf, size);
 }
 
-/* ==================== 全量GC ==================== */
+/* ==================== 第3层：存储管理 — GC ==================== */
+
+/* 切换到空闲扇区用于GC写入，优先使用非相邻空闲扇区 */
+static nkv_err_t switch_to_gc_target(void)
+{
+    int8_t free_idx = find_free_sector();
+    if (free_idx >= 0)
+        return switch_to_sector((uint8_t) free_idx);
+    return NKV_ERR_NO_SPACE;
+}
+
 static nkv_err_t do_compact(void)
 {
-#if NKV_TLV_RETENTION_ENABLE
-    prepare_tlv_keep_info();
-#endif
+    /* 1. 记录原始 active_sector，建立固定的源扇区遍历列表。
+     *    这样即使 active_sector 在 GC 中途因 NO_SPACE 而切换，
+     *    源扇区列表也不会改变，避免漏扫或重扫。 */
+    uint8_t orig_active = g_nkv.active_sector;
+    uint8_t src_sectors[16];
+    uint8_t src_count = 0;
 
-    nkv_err_t err = switch_to_next_sector();
+    for (uint8_t s = 1; s < g_nkv.flash.sector_count; s++)
+    {
+        uint8_t idx = PREV_SECTOR(orig_active, s);
+        if (nkv_is_sector_valid(idx))
+        {
+            if (src_count >= NKV_MAX_TRACKED_SECTORS)
+                return NKV_ERR_INVALID;
+            src_sectors[src_count++] = idx;
+        }
+    }
+
+    if (src_count == 0)
+        return NKV_ERR_NO_SPACE;
+
+    nkv_err_t err = switch_to_gc_target();
     if (err != NKV_OK)
         return err;
 
     uint8_t bitmap[32] = {0};
 
-    for (uint8_t s = 1; s < g_nkv.flash.sector_count; s++)
+    for (uint8_t si = 0; si < src_count; si++)
     {
-        uint8_t idx = PREV_SECTOR(g_nkv.active_sector, s);
-        if (!nkv_is_sector_valid(idx))
-            continue;
-
+        uint8_t  idx    = src_sectors[si];
         uint32_t sector = SECTOR_ADDR(idx);
         uint32_t offset = ALIGNED_HDR_SIZE;
 
@@ -531,33 +535,27 @@ static nkv_err_t do_compact(void)
             if (entry.state == NKV_STATE_ERASED)
                 break;
 
+            if (!ENTRY_VALID(entry))
+                break;
+
             uint32_t entry_size = ENTRY_SIZE(entry);
+            if (offset + entry_size > g_nkv.flash.sector_size)
+                break;
 
             /* 仅迁移 VALID 状态的数据。
-             * PRE_DEL 状态的数据在 GC 时被视为旧数据，不予迁移（因为新键一定已存在或系统处于异常态）。
+             * PRE_DEL 状态的数据在 GC 时被视为旧数据，不予迁移。
              * DELETED 和 WRITING 状态的数据直接跳过。
              */
             if (entry.state == NKV_STATE_VALID && entry.val_len > 0)
             {
-#if NKV_TLV_RETENTION_ENABLE
-                /* TLV保留检查 */
-                if (entry.key_len == 0)
-                {
-                    uint8_t type;
-                    g_nkv.flash.read(sector + offset + NKV_HEADER_SIZE, &type, 1);
-                    if (!should_migrate_tlv(type, sector + offset))
-                    {
-                        offset += entry_size;
-                        continue;
-                    }
-                }
-#endif
-                /* 读取键并检查是否需要迁移 */
-                char key[NKV_MAX_KEY_LEN] = {0};
-                g_nkv.flash.read(sector + offset + NKV_HEADER_SIZE, (uint8_t*) key, entry.key_len);
-
-                uint8_t hash      = hash_key(key, entry.key_len);
                 uint8_t need_copy = 0;
+
+                /* KV 条目：基于键名去重 */
+                char key[NKV_MAX_KEY_LEN] = {0};
+                if (g_nkv.flash.read(sector + offset + NKV_HEADER_SIZE, (uint8_t*) key, entry.key_len) != 0)
+                    return NKV_ERR_FLASH;
+
+                uint8_t hash = hash_key(key, entry.key_len);
 
                 if (!bitmap_test(bitmap, hash))
                 {
@@ -565,19 +563,36 @@ static nkv_err_t do_compact(void)
                 }
                 else
                 {
+                    /* hash 冲突：精确检查目标扇区是否已有该键 */
                     nkv_entry_t existing;
                     if (find_key_in_sector(g_nkv.active_sector, key, &existing) == 0)
                         need_copy = 1;
                 }
 
                 if (need_copy)
+                    bitmap_set(bitmap, hash);
+
+                if (need_copy)
                 {
                     nkv_err_t ret = migrate_entry(sector + offset, &entry);
                     if (ret == NKV_ERR_NO_SPACE)
                     {
-                        err = switch_to_next_sector();
+                        /* 当前目标扇区已满，擦除已经完成迁移的源扇区来腾出空间 */
+                        for (uint8_t j = 0; j < si; j++)
+                        {
+                            uint8_t done_idx = src_sectors[j];
+                            if (done_idx != g_nkv.active_sector)
+                            {
+                                if (g_nkv.flash.erase(SECTOR_ADDR(done_idx)) != 0)
+                                    return NKV_ERR_FLASH;
+                                g_nkv.erase_count[done_idx]++; /* 擦除成功，递增计数 */
+                            }
+                        }
+
+                        err = switch_to_gc_target();
                         if (err != NKV_OK)
                             return err;
+
                         memset(bitmap, 0, sizeof(bitmap));
                         ret = migrate_entry(sector + offset, &entry);
                         if (ret != NKV_OK)
@@ -587,16 +602,24 @@ static nkv_err_t do_compact(void)
                     {
                         return ret;
                     }
-                    bitmap_set(bitmap, hash);
                 }
             }
             offset += entry_size;
         }
+
+        /* 当前源扇区迁移完成，擦除以释放空间 */
+        if (idx != g_nkv.active_sector)
+        {
+            if (g_nkv.flash.erase(SECTOR_ADDR(idx)) != 0)
+                return NKV_ERR_FLASH;
+            g_nkv.erase_count[idx]++; /* 擦除成功，递增计数 */
+        }
     }
+    g_nkv.gc_count++; /* GC完成，递增计数 */
     return NKV_OK;
 }
 
-/* ==================== 增量GC ==================== */
+/* 增量GC */
 #if NKV_INCREMENTAL_GC
 /* 统计空闲扇区数 */
 static uint8_t count_free_sectors(void)
@@ -619,12 +642,9 @@ static uint8_t should_start_gc(void)
 /* 启动增量GC */
 static uint8_t start_incremental_gc(void)
 {
-    #if NKV_TLV_RETENTION_ENABLE
-    prepare_tlv_keep_info();
-    #endif
-
     uint8_t  oldest_idx = 0;
-    uint16_t oldest_seq = 0xFFFF;
+    uint16_t oldest_seq = 0;
+    uint8_t  found      = 0;
 
     for (uint8_t i = 0; i < g_nkv.flash.sector_count; i++)
     {
@@ -640,15 +660,16 @@ static uint8_t start_incremental_gc(void)
              *   普通比较: 0xFFFE > 0x0001 → 错误地认为旧扇区更新
              *   带符号差值: (int16_t)(0xFFFE - 0x0001) = -3 < 0 → 正确识别新扇区
              */
-            if ((int16_t) (oldest_seq - hdr.seq) > 0)
+            if (!found || (int16_t) (oldest_seq - hdr.seq) > 0)
             {
                 oldest_seq = hdr.seq;
                 oldest_idx = i;
+                found      = 1;
             }
         }
     }
 
-    if (oldest_seq == 0xFFFF)
+    if (!found)
         return 0;
 
     g_nkv.gc_src_sector = oldest_idx;
@@ -674,41 +695,53 @@ static uint8_t incremental_gc_step(void)
         if (entry.state == NKV_STATE_ERASED)
             break;
 
-        uint32_t entry_size = ENTRY_SIZE(entry);
+        if (!ENTRY_VALID(entry))
+            break;
 
-        /* 增量 GC 同样只迁移 VALID 状态的数据 */
+        uint32_t entry_size = ENTRY_SIZE(entry);
+        if (g_nkv.gc_src_offset + entry_size > g_nkv.flash.sector_size)
+            break;
+
         if (entry.state != NKV_STATE_VALID || entry.val_len == 0)
         {
             g_nkv.gc_src_offset += entry_size;
             continue;
         }
 
-    #if NKV_TLV_RETENTION_ENABLE
-        if (entry.key_len == 0)
-        {
-            uint8_t type;
-            g_nkv.flash.read(sector + g_nkv.gc_src_offset + NKV_HEADER_SIZE, &type, 1);
-            if (!should_migrate_tlv(type, sector + g_nkv.gc_src_offset))
-            {
-                g_nkv.gc_src_offset += entry_size;
-                continue;
-            }
-        }
-    #endif
+        uint8_t need_copy = 0;
 
+        /* KV: 基于键名去重 */
         char key[NKV_MAX_KEY_LEN] = {0};
-        g_nkv.flash.read(sector + g_nkv.gc_src_offset + NKV_HEADER_SIZE, (uint8_t*) key, entry.key_len);
+        if (g_nkv.flash.read(sector + g_nkv.gc_src_offset + NKV_HEADER_SIZE, (uint8_t*) key, entry.key_len) != 0)
+        {
+            g_nkv.gc_active = 0;
+            return 0;
+        }
 
         uint8_t hash = hash_key(key, entry.key_len);
 
         if (!bitmap_test(g_nkv.gc_bitmap, hash))
         {
-            nkv_entry_t new_entry;
-            if (find_key_in_sector(g_nkv.active_sector, key, &new_entry) == 0)
-            {
-                migrate_entry(sector + g_nkv.gc_src_offset, &entry);
-            }
+            need_copy = 1;
+        }
+        else
+        {
+            nkv_entry_t existing;
+            if (find_key_in_sector(g_nkv.active_sector, key, &existing) == 0)
+                need_copy = 1;
+        }
+
+        if (need_copy)
             bitmap_set(g_nkv.gc_bitmap, hash);
+
+        if (need_copy)
+        {
+            nkv_err_t ret = migrate_entry(sector + g_nkv.gc_src_offset, &entry);
+            if (ret != NKV_OK)
+            {
+                g_nkv.gc_active = 0;
+                return 0;
+            }
         }
 
         g_nkv.gc_src_offset += entry_size;
@@ -716,7 +749,13 @@ static uint8_t incremental_gc_step(void)
     }
 
     /* 扫描完成，擦除源扇区 */
-    g_nkv.flash.erase(SECTOR_ADDR(g_nkv.gc_src_sector));
+    if (g_nkv.flash.erase(SECTOR_ADDR(g_nkv.gc_src_sector)) != 0)
+    {
+        g_nkv.gc_active = 0;
+        return 0;
+    }
+    g_nkv.erase_count[g_nkv.gc_src_sector]++; /* 擦除成功，递增计数 */
+    g_nkv.gc_count++;                         /* GC完成，递增计数 */
     g_nkv.gc_active = 0;
 
     if (count_free_sectors() < 1)
@@ -741,7 +780,63 @@ static void do_incremental_gc(void)
 }
 #endif
 
-/* ==================== 公共API ==================== */
+/* ==================== 第3层：存储管理 — 条目追加与空间管理 ==================== */
+
+/**
+ * @brief 将已编码的条目追加到活动扇区（两阶段提交：WRITING → VALID）
+ * @param buf 已编码的条目缓冲区（state 字段须为 WRITING）
+ * @param size 条目大小（已对齐）
+ * @return NKV_OK 或错误码
+ */
+static nkv_err_t storage_append_entry(const uint8_t* buf, uint32_t size)
+{
+    if (g_nkv.write_offset + size > g_nkv.flash.sector_size)
+        return NKV_ERR_NO_SPACE;
+
+    uint32_t dest = SECTOR_ADDR(g_nkv.active_sector) + g_nkv.write_offset;
+    if (g_nkv.flash.write(dest, buf, size) != 0)
+        return NKV_ERR_FLASH;
+
+    nkv_err_t ret = update_entry_state(dest, NKV_STATE_VALID);
+    if (ret != NKV_OK)
+        return ret;
+
+    g_nkv.write_offset += size;
+    g_nkv.write_count++;
+    return NKV_OK;
+}
+
+/**
+ * @brief 确保活动扇区有足够空间，必要时触发扇区切换或 GC
+ * @param needed 所需字节数
+ * @return NKV_OK 空间充足，NKV_ERR_NO_SPACE 无法释放足够空间
+ */
+static nkv_err_t storage_ensure_space(uint32_t needed)
+{
+    if (g_nkv.write_offset + needed <= g_nkv.flash.sector_size)
+        return NKV_OK;
+
+    int8_t free_idx = find_free_sector();
+    if (free_idx >= 0)
+    {
+        nkv_err_t err = switch_to_sector((uint8_t) free_idx);
+        if (err != NKV_OK)
+            return err;
+    }
+    else
+    {
+        nkv_err_t err = do_compact();
+        if (err != NKV_OK)
+            return err;
+    }
+
+    if (g_nkv.write_offset + needed > g_nkv.flash.sector_size)
+        return NKV_ERR_NO_SPACE;
+
+    return NKV_OK;
+}
+
+/* ==================== 第4层：KV API ==================== */
 
 nkv_err_t nkv_internal_init(const nkv_flash_ops_t* ops)
 {
@@ -749,7 +844,9 @@ nkv_err_t nkv_internal_init(const nkv_flash_ops_t* ops)
         return NKV_ERR_INVALID;
     if (ops->sector_count < 2)
         return NKV_ERR_INVALID;
-    if (ops->align == 0 || (ops->align & (ops->align - 1)) != 0)
+    if (ops->sector_count > NKV_MAX_TRACKED_SECTORS)
+        return NKV_ERR_INVALID;
+    if (ops->align == 0 || (ops->align & (ops->align - 1)) != 0 || ops->align > 32)
         return NKV_ERR_INVALID;
 
     /* 写入原子性断言：对齐值必须 >= 2 字节（状态字段大小），以保证状态更新的原子性 */
@@ -820,6 +917,13 @@ nkv_err_t nkv_format(void)
         }
     }
 
+    /* 清零擦除计数 */
+    memset(g_nkv.erase_count, 0, sizeof(g_nkv.erase_count));
+
+    /* 清零统计计数 */
+    g_nkv.gc_count    = 0;
+    g_nkv.write_count = 0;
+
     nkv_sector_hdr_t hdr     = {.magic = NKV_MAGIC, .seq = 1};
     uint32_t         hdr_len = ALIGN(sizeof(hdr));
     uint8_t          buf[32];
@@ -834,6 +938,15 @@ nkv_err_t nkv_format(void)
     g_nkv.sector_seq    = 1;
     g_nkv.write_offset  = ALIGNED_HDR_SIZE;
     g_nkv.initialized   = 1;
+
+#if NKV_CACHE_ENABLE
+    nkv_cache_clear();
+#endif
+
+#if NKV_INCREMENTAL_GC
+    g_nkv.gc_active = 0;
+#endif
+
     return NKV_OK;
 }
 
@@ -864,73 +977,55 @@ nkv_err_t nkv_set(const char* key, const void* value, uint8_t len)
     if (key_len >= NKV_MAX_KEY_LEN)
         return NKV_ERR_INVALID;
 
-    /* 1. 查找旧条目 */
+    /* 1. 查找旧条目（第3层：索引） */
     nkv_entry_t old_entry;
     uint32_t    old_addr  = find_key(key, &old_entry);
     uint8_t     is_update = (old_addr != 0 && old_entry.val_len > 0);
 
-    /* 2. 计算并检查条目大小 */
-    uint32_t entry_size = ALIGN(NKV_HEADER_SIZE + key_len + len + NKV_CRC_SIZE);
+#if NKV_SKIP_UNCHANGED
+    /* 值未变化则跳过写入，减少Flash磨损 */
+    if (is_update && old_entry.val_len == len)
+    {
+        uint8_t old_val[NKV_MAX_VALUE_LEN];
+        if (nkv_record_read_value(old_addr, &old_entry, old_val, sizeof(old_val), NULL) == NKV_OK)
+        {
+            if (memcmp(old_val, value, len) == 0)
+                return NKV_OK; /* 值相同，跳过写入 */
+        }
+    }
+#endif
 
-    /* 断言：单个条目不能超过扇区有效空间 */
+    /* 2. 编码新条目（第2层：Record 编码） */
+    static uint8_t buf[MAX_ENTRY_SIZE];
+    uint32_t       entry_size = nkv_record_encode(buf, key, key_len, value, len);
+
     NKV_ASSERT(entry_size <= g_nkv.flash.sector_size - ALIGNED_HDR_SIZE && "entry_size exceeds sector capacity");
 
-    if (g_nkv.write_offset + entry_size > g_nkv.flash.sector_size)
-    {
-        int8_t free_idx = find_free_sector();
-        if (free_idx >= 0)
-        {
-            nkv_err_t err = switch_to_sector((uint8_t) free_idx);
-            if (err != NKV_OK)
-                return err;
-        }
-        else
-        {
-            nkv_err_t err = do_compact();
-            if (err != NKV_OK)
-                return err;
-        }
-        if (g_nkv.write_offset + entry_size > g_nkv.flash.sector_size)
-            return NKV_ERR_NO_SPACE;
-    }
+    /* 3. 确保空间（第3层：存储管理） */
+    nkv_err_t err = storage_ensure_space(entry_size);
+    if (err != NKV_OK)
+        return err;
 
-    /* 3. 二阶段提交：如果是更新，先标记旧键为 PRE_DEL */
+    /* 4. 二阶段提交：如果是更新，先标记旧键为 PRE_DEL */
     if (is_update)
     {
-        update_entry_state(old_addr, NKV_STATE_PRE_DEL);
+        nkv_err_t st = update_entry_state(old_addr, NKV_STATE_PRE_DEL);
+        if (st != NKV_OK)
+            return st;
     }
 
-    /* 4. 构建并写入新条目 (WRITING 状态) */
-    static uint8_t buf[MAX_ENTRY_SIZE];
-    nkv_entry_t*   entry = (nkv_entry_t*) buf;
-
-    memset(buf, 0xFF, entry_size);
-    entry->state    = NKV_STATE_WRITING;
-    entry->key_len  = key_len;
-    entry->val_len  = len;
-    entry->key_hash = hash_key(key, key_len); /* 存储键哈希 */
-    entry->reserved = 0xFF;
-
-    memcpy(buf + NKV_HEADER_SIZE, key, key_len);
-    memcpy(buf + NKV_HEADER_SIZE + key_len, value, len);
-
-    uint16_t crc = calc_crc16(buf + NKV_HEADER_SIZE, key_len + len);
-    memcpy(buf + NKV_HEADER_SIZE + key_len + len, &crc, 2);
-
-    uint32_t new_addr = SECTOR_ADDR(g_nkv.active_sector) + g_nkv.write_offset;
-    if (g_nkv.flash.write(new_addr, buf, entry_size) != 0)
-        return NKV_ERR_FLASH;
-
-    /* 5. 标记新键为 VALID */
-    update_entry_state(new_addr, NKV_STATE_VALID);
+    /* 5. 追加新条目（第3层：存储写入） */
+    err = storage_append_entry(buf, entry_size);
+    if (err != NKV_OK)
+        return err;
 
     /* 6. 标记旧键为 DELETED */
     if (is_update)
     {
-        update_entry_state(old_addr, NKV_STATE_DELETED);
+        nkv_err_t st = update_entry_state(old_addr, NKV_STATE_DELETED);
+        if (st != NKV_OK)
+            return st;
     }
-
-    g_nkv.write_offset += entry_size;
 
 #if NKV_CACHE_ENABLE
     if (len > 0)
@@ -963,43 +1058,22 @@ nkv_err_t nkv_get(const char* key, void* buf, uint8_t size, uint8_t* out_len)
     }
 #endif
 
+    /* 第3层：查找键 */
     nkv_entry_t entry;
     uint32_t    addr = find_key(key, &entry);
     if (addr == 0 || entry.val_len == 0)
         return NKV_ERR_NOT_FOUND;
+    if (!ENTRY_VALID(entry))
+        return NKV_ERR_INVALID;
 
-#if NKV_VERIFY_ON_READ
-    /* CRC 校验：读取完整的 Key+Value 并验证 */
-    {
-        static uint8_t verify_buf[NKV_MAX_KEY_LEN + NKV_MAX_VALUE_LEN];
-        uint16_t       data_len = entry.key_len + entry.val_len;
-        uint16_t       stored_crc, calc_crc;
-
-        if (g_nkv.flash.read(addr + NKV_HEADER_SIZE, verify_buf, data_len) != 0)
-            return NKV_ERR_FLASH;
-        if (g_nkv.flash.read(addr + NKV_HEADER_SIZE + data_len, (uint8_t*) &stored_crc, NKV_CRC_SIZE) != 0)
-            return NKV_ERR_FLASH;
-
-        calc_crc = calc_crc16(verify_buf, data_len);
-        if (calc_crc != stored_crc)
-            return NKV_ERR_CRC;
-
-        /* CRC 通过，从 verify_buf 中复制值 */
-        uint8_t len = (entry.val_len < size) ? entry.val_len : size;
-        memcpy(buf, verify_buf + entry.key_len, len);
-        if (out_len)
-            *out_len = len;
-    }
-#else
-    uint8_t len = (entry.val_len < size) ? entry.val_len : size;
-    if (g_nkv.flash.read(addr + NKV_HEADER_SIZE + entry.key_len, buf, len) != 0)
-        return NKV_ERR_FLASH;
-    if (out_len)
-        *out_len = len;
-#endif
+    /* 第2层：读取并解码 value */
+    nkv_err_t err = nkv_record_read_value(addr, &entry, buf, size, out_len);
+    if (err != NKV_OK)
+        return err;
 
 #if NKV_CACHE_ENABLE
-    cache_update(key, buf, (entry.val_len < size) ? entry.val_len : size);
+    if (entry.val_len <= size)
+        cache_update(key, buf, entry.val_len);
 #endif
 
     return NKV_OK;
@@ -1007,6 +1081,8 @@ nkv_err_t nkv_get(const char* key, void* buf, uint8_t size, uint8_t* out_len)
 
 nkv_err_t nkv_del(const char* key)
 {
+    if (!key)
+        return NKV_ERR_INVALID;
 #if NKV_CACHE_ENABLE
     cache_remove(key);
 #endif
@@ -1022,12 +1098,175 @@ uint8_t nkv_exists(const char* key)
     return (addr != 0 && entry.val_len > 0);
 }
 
+/**
+ * @brief 遍历所有有效的键值对
+ * @param cb 回调函数，返回 0 继续遍历，非 0 停止
+ * @param ctx 用户上下文指针，传递给回调函数
+ * @return NKV_OK 成功完成遍历，NKV_ERR_INVALID 参数无效
+ *
+ * @details 从最新扇区(active)向旧扇区扫描，使用已处理键列表精确去重。
+ *          相同键只回调一次（最新值）。回调返回非 0 时提前终止。
+ */
+nkv_err_t nkv_foreach(nkv_foreach_fn cb, void* ctx)
+{
+    if (!g_nkv.initialized || !cb)
+        return NKV_ERR_INVALID;
+
+    /* 已处理键追踪：bitmap 用于快速过滤，键列表用于精确去重 */
+    uint8_t bitmap[32] = {0};
+
+    /* 栈上缓冲区存储已处理的键 */
+    struct
+    {
+        char    key[NKV_MAX_KEY_LEN];
+        uint8_t len;
+    } processed[NKV_FOREACH_MAX_KEYS];
+
+    uint8_t processed_count = 0;
+    char    key_buf[NKV_MAX_KEY_LEN];
+    uint8_t val_buf[NKV_MAX_VALUE_LEN];
+
+    /* 按 find_key 的顺序遍历：从 active_sector 开始向旧扇区扫描 */
+    for (uint8_t i = 0; i < g_nkv.flash.sector_count; i++)
+    {
+        uint8_t idx = PREV_SECTOR(g_nkv.active_sector, i);
+        if (!nkv_is_sector_valid(idx))
+            continue;
+
+        uint32_t sector = SECTOR_ADDR(idx);
+        uint32_t offset = ALIGNED_HDR_SIZE;
+
+        while (offset <= g_nkv.flash.sector_size - ALIGN(NKV_HEADER_SIZE))
+        {
+            nkv_entry_t entry;
+            if (g_nkv.flash.read(sector + offset, (uint8_t*) &entry, NKV_HEADER_SIZE) != 0)
+                break;
+            if (entry.state == NKV_STATE_ERASED)
+                break;
+
+            if (!ENTRY_VALID(entry))
+                break;
+
+            uint32_t entry_size = ENTRY_SIZE(entry);
+            if (offset + entry_size > g_nkv.flash.sector_size)
+                break;
+
+            /* 仅处理有效且有值的条目 */
+            if (entry.state == NKV_STATE_VALID && entry.val_len > 0)
+            {
+                /* 读取键名 */
+                if (g_nkv.flash.read(sector + offset + NKV_HEADER_SIZE, (uint8_t*) key_buf, entry.key_len) != 0)
+                    break;
+
+                uint8_t hash      = hash_key(key_buf, entry.key_len);
+                uint8_t need_call = 1;
+
+                /* 快速过滤：如果 bitmap 中没有该 hash，一定是新键 */
+                if (bitmap_test(bitmap, hash))
+                {
+                    /* hash 冲突：在已处理列表中精确查找 */
+                    for (uint8_t j = 0; j < processed_count; j++)
+                    {
+                        if (processed[j].len == entry.key_len && memcmp(processed[j].key, key_buf, entry.key_len) == 0)
+                        {
+                            need_call = 0; /* 已处理过该键 */
+                            break;
+                        }
+                    }
+                }
+
+                if (need_call)
+                {
+                    /* 记录到已处理列表 */
+                    if (processed_count < NKV_FOREACH_MAX_KEYS)
+                    {
+                        memcpy(processed[processed_count].key, key_buf, entry.key_len);
+                        processed[processed_count].len = entry.key_len;
+                        processed_count++;
+                        bitmap_set(bitmap, hash);
+                    }
+
+                    /* 读取值 */
+                    uint8_t   out_len;
+                    nkv_err_t err =
+                        nkv_record_read_value(sector + offset, &entry, val_buf, NKV_MAX_VALUE_LEN, &out_len);
+                    if (err != NKV_OK)
+                        break;
+
+                    /* 调用回调 */
+                    key_buf[entry.key_len] = '\0';
+                    if (cb(key_buf, val_buf, entry.val_len, ctx) != 0)
+                        return NKV_OK; /* 回调要求停止 */
+                }
+            }
+
+            offset += entry_size;
+        }
+    }
+
+    return NKV_OK;
+}
+
 void nkv_get_usage(uint32_t* used, uint32_t* total)
 {
     if (used)
         *used = g_nkv.write_offset;
     if (total)
         *total = g_nkv.flash.sector_size * g_nkv.flash.sector_count;
+}
+
+/**
+ * @brief 获取详细的存储统计信息
+ * @param stats 统计信息输出结构体
+ */
+void nkv_get_stats(nkv_stats_t* stats)
+{
+    if (!stats)
+        return;
+
+    /* 直接字段赋值 */
+    stats->used_bytes    = g_nkv.write_offset;
+    stats->total_bytes   = g_nkv.flash.sector_size * g_nkv.flash.sector_count;
+    stats->active_sector = g_nkv.active_sector;
+    stats->sector_seq    = g_nkv.sector_seq;
+    stats->gc_count      = g_nkv.gc_count;
+    stats->write_count   = g_nkv.write_count;
+
+    /* 扫描统计 */
+    stats->valid_sectors   = 0;
+    stats->free_sectors    = 0;
+    stats->valid_entries   = 0;
+    stats->deleted_entries = 0;
+
+    for (uint8_t i = 0; i < g_nkv.flash.sector_count; i++)
+    {
+        if (nkv_is_sector_valid(i))
+            stats->valid_sectors++;
+        else
+            stats->free_sectors++;
+
+        /* 遍历扇区统计条目 */
+        uint32_t sector = SECTOR_ADDR(i);
+        uint32_t offset = ALIGNED_HDR_SIZE;
+
+        while (offset <= g_nkv.flash.sector_size - ALIGN(NKV_HEADER_SIZE))
+        {
+            nkv_entry_t entry;
+            if (g_nkv.flash.read(sector + offset, (uint8_t*) &entry, NKV_HEADER_SIZE) != 0)
+                break;
+            if (entry.state == NKV_STATE_ERASED)
+                break;
+            if (!ENTRY_VALID(entry))
+                break;
+
+            if (entry.state == NKV_STATE_VALID)
+                stats->valid_entries++;
+            else if (entry.state == NKV_STATE_DELETED)
+                stats->deleted_entries++;
+
+            offset += ENTRY_SIZE(entry);
+        }
+    }
 }
 
 #if NKV_INCREMENTAL_GC
@@ -1069,7 +1308,32 @@ void nkv_cache_clear(void)
 }
 #endif
 
-/* ==================== 默认值同步 ==================== */
+/* ==================== 磨损均衡统计API ==================== */
+
+/**
+ * @brief 获取磨损均衡统计信息
+ * @param stats 输出统计结构体
+ * @details 统计各扇区擦除次数、总擦除次数、最大/最小擦除次数
+ */
+void nkv_get_wear_stats(nkv_wear_stats_t* stats)
+{
+    if (!stats)
+        return;
+
+    memset(stats, 0, sizeof(nkv_wear_stats_t));
+
+    for (uint8_t i = 0; i < g_nkv.flash.sector_count; i++)
+    {
+        stats->erase_count[i] = g_nkv.erase_count[i];
+        stats->total_erases += g_nkv.erase_count[i];
+        if (g_nkv.erase_count[i] > stats->max_erase)
+            stats->max_erase = g_nkv.erase_count[i];
+        if (i == 0 || g_nkv.erase_count[i] < stats->min_erase)
+            stats->min_erase = g_nkv.erase_count[i];
+    }
+}
+
+/* ==================== 第4层：默认值同步 ==================== */
 
 static void nkv_sync_version(void)
 {
@@ -1083,6 +1347,16 @@ static void nkv_sync_version(void)
     {
         NKV_LOG_I("Config version changed: %d -> %d, syncing defaults...", (int) saved_ver, NKV_SETTING_VER);
 
+        /* 调用用户迁移回调 */
+        if (g_nkv.migrate_cb)
+        {
+            nkv_err_t cb_err = g_nkv.migrate_cb(saved_ver, NKV_SETTING_VER);
+            if (cb_err != NKV_OK)
+            {
+                NKV_LOG_E("Migration callback failed: %d", cb_err);
+            }
+        }
+
         /* 同步 KV 默认值 */
         if (g_nkv.defaults)
         {
@@ -1095,24 +1369,17 @@ static void nkv_sync_version(void)
             }
         }
 
-        /* 同步 TLV 默认值 */
-        if (g_tlv_defaults)
-        {
-            for (uint16_t i = 0; i < g_tlv_default_count; i++)
-            {
-                if (g_tlv_defaults[i].type != 0 && !nkv_tlv_exists(g_tlv_defaults[i].type))
-                {
-                    nkv_tlv_set(g_tlv_defaults[i].type, g_tlv_defaults[i].value, g_tlv_defaults[i].len);
-                }
-            }
-        }
-
         uint32_t new_ver = NKV_SETTING_VER;
         nkv_set(NKV_VER_KEY, &new_ver, sizeof(new_ver));
     }
 }
 
-/* ==================== 默认值API ==================== */
+/* ==================== 第4层：默认值API ==================== */
+
+void nkv_set_migrate_cb(nkv_migrate_fn cb)
+{
+    g_nkv.migrate_cb = cb;
+}
 
 void nkv_set_defaults(const nkv_default_t* defs, uint16_t count)
 {
@@ -1190,92 +1457,112 @@ nkv_instance_t* nkv_get_instance(void)
     return &g_nkv;
 }
 
-/* ==================== TLV实现 ==================== */
+/* ==================== 批量操作 ==================== */
 
-/* 在扇区中查找TLV类型 */
-static uint32_t find_tlv_in_sector(uint8_t idx, uint8_t type, nkv_entry_t* out)
+nkv_err_t nkv_set_multi(const nkv_batch_item_t* items, uint8_t count)
 {
-    tlv_match_ctx_t ctx = {.type = type};
-    return find_in_sector(idx, tlv_matcher, &ctx, out);
-}
+    if (!g_nkv.initialized || !items || count == 0)
+        return NKV_ERR_INVALID;
 
-/* 在所有扇区中查找TLV类型 */
-static uint32_t find_tlv(uint8_t type, nkv_entry_t* out)
-{
-    for (uint8_t i = 0; i < g_nkv.flash.sector_count; i++)
+    /* 参数校验 */
+    for (uint8_t i = 0; i < count; i++)
     {
-        uint8_t idx = PREV_SECTOR(g_nkv.active_sector, i);
-        if (!nkv_is_sector_valid(idx))
-            continue;
-        uint32_t addr = find_tlv_in_sector(idx, type, out);
-        if (addr != 0)
-            return addr;
+        if (!items[i].key || items[i].len > NKV_MAX_VALUE_LEN)
+            return NKV_ERR_INVALID;
+        if (items[i].len > 0 && !items[i].value)
+            return NKV_ERR_INVALID;
+
+        uint8_t key_len = strlen(items[i].key);
+        if (key_len >= NKV_MAX_KEY_LEN)
+            return NKV_ERR_INVALID;
     }
-    return 0;
-}
 
-/**
- * @brief 内部函数：追加写入条目（不查找旧条目）
- * @param key 键名
- * @param value 值
- * @param len 值长度
- * @return 错误码
- */
-static nkv_err_t nkv_append_entry(const char* key, const void* value, uint8_t len)
-{
-    if (!g_nkv.initialized || !key || len > NKV_MAX_VALUE_LEN)
-        return NKV_ERR_INVALID;
-    if (len > 0 && !value)
-        return NKV_ERR_INVALID;
-
-    uint8_t key_len = strlen(key);
-    if (key_len >= NKV_MAX_KEY_LEN)
-        return NKV_ERR_INVALID;
-
-    uint32_t entry_size = ALIGN(NKV_HEADER_SIZE + key_len + len + NKV_CRC_SIZE);
-    NKV_ASSERT(entry_size <= g_nkv.flash.sector_size - ALIGNED_HDR_SIZE && "entry_size exceeds sector capacity");
-
-    if (g_nkv.write_offset + entry_size > g_nkv.flash.sector_size)
+    /* 计算实际需要写入的空间（考虑 NKV_SKIP_UNCHANGED 优化） */
+    uint32_t total_size = 0;
+    for (uint8_t i = 0; i < count; i++)
     {
-        int8_t free_idx = find_free_sector();
-        if (free_idx >= 0)
+        uint8_t     key_len = strlen(items[i].key);
+        nkv_entry_t old_entry;
+        uint32_t    old_addr  = find_key(items[i].key, &old_entry);
+        uint8_t     is_update = (old_addr != 0 && old_entry.val_len > 0);
+
+        /* 检查是否需要写入（值是否变化） */
+#if NKV_SKIP_UNCHANGED
+        if (is_update && old_entry.val_len == items[i].len)
         {
-            nkv_err_t err = switch_to_sector((uint8_t) free_idx);
+            uint8_t old_val[NKV_MAX_VALUE_LEN];
+            if (nkv_record_read_value(old_addr, &old_entry, old_val, sizeof(old_val), NULL) == NKV_OK)
+            {
+                if (memcmp(old_val, items[i].value, items[i].len) == 0)
+                    continue; /* 值相同，跳过此条目 */
+            }
+        }
+#endif
+        total_size += ALIGN(NKV_HEADER_SIZE + key_len + items[i].len + NKV_CRC_SIZE);
+    }
+
+    /* 确保总空间（如果所有条目都跳过，则无需申请空间） */
+    nkv_err_t err;
+    if (total_size > 0)
+    {
+        err = storage_ensure_space(total_size);
+        if (err != NKV_OK)
+            return err;
+    }
+
+    /* 批量写入 */
+    for (uint8_t i = 0; i < count; i++)
+    {
+        uint8_t     key_len = strlen(items[i].key);
+        nkv_entry_t old_entry;
+        uint32_t    old_addr  = find_key(items[i].key, &old_entry);
+        uint8_t     is_update = (old_addr != 0 && old_entry.val_len > 0);
+
+        /* 检查值是否变化 */
+#if NKV_SKIP_UNCHANGED
+        if (is_update && old_entry.val_len == items[i].len)
+        {
+            uint8_t old_val[NKV_MAX_VALUE_LEN];
+            if (nkv_record_read_value(old_addr, &old_entry, old_val, sizeof(old_val), NULL) == NKV_OK)
+            {
+                if (memcmp(old_val, items[i].value, items[i].len) == 0)
+                    continue; /* 值相同，跳过 */
+            }
+        }
+#endif
+
+        /* 编码并写入 */
+        static uint8_t buf[MAX_ENTRY_SIZE];
+        uint32_t       entry_size = nkv_record_encode(buf, items[i].key, key_len, items[i].value, items[i].len);
+
+        /* 标记旧条目 */
+        if (is_update)
+        {
+            err = update_entry_state(old_addr, NKV_STATE_PRE_DEL);
             if (err != NKV_OK)
                 return err;
         }
+
+        /* 追加新条目 */
+        err = storage_append_entry(buf, entry_size);
+        if (err != NKV_OK)
+            return err;
+
+        /* 完成旧条目删除 */
+        if (is_update)
+        {
+            err = update_entry_state(old_addr, NKV_STATE_DELETED);
+            if (err != NKV_OK)
+                return err;
+        }
+
+#if NKV_CACHE_ENABLE
+        if (items[i].len > 0)
+            cache_update(items[i].key, items[i].value, items[i].len);
         else
-        {
-            nkv_err_t err = do_compact();
-            if (err != NKV_OK)
-                return err;
-        }
-        if (g_nkv.write_offset + entry_size > g_nkv.flash.sector_size)
-            return NKV_ERR_NO_SPACE;
+            cache_remove(items[i].key);
+#endif
     }
-
-    static uint8_t buf[MAX_ENTRY_SIZE];
-    nkv_entry_t*   entry = (nkv_entry_t*) buf;
-
-    memset(buf, 0xFF, entry_size);
-    entry->state    = NKV_STATE_WRITING;
-    entry->key_len  = key_len;
-    entry->val_len  = len;
-    entry->key_hash = hash_key(key, key_len); /* 存储键哈希 */
-    entry->reserved = 0xFF;
-
-    memcpy(buf + NKV_HEADER_SIZE, key, key_len);
-    memcpy(buf + NKV_HEADER_SIZE + key_len, value, len);
-
-    uint16_t crc = calc_crc16(buf + NKV_HEADER_SIZE, key_len + len);
-    memcpy(buf + NKV_HEADER_SIZE + key_len + len, &crc, 2);
-
-    uint32_t new_addr = SECTOR_ADDR(g_nkv.active_sector) + g_nkv.write_offset;
-    if (g_nkv.flash.write(new_addr, buf, entry_size) != 0)
-        return NKV_ERR_FLASH;
-
-    update_entry_state(new_addr, NKV_STATE_VALID);
-    g_nkv.write_offset += entry_size;
 
 #if NKV_INCREMENTAL_GC
     do_incremental_gc();
@@ -1284,321 +1571,207 @@ static nkv_err_t nkv_append_entry(const char* key, const void* value, uint8_t le
     return NKV_OK;
 }
 
-nkv_err_t nkv_tlv_set(uint8_t type, const void* value, uint8_t len)
+nkv_err_t nkv_get_multi(const char** keys, uint8_t key_count, nkv_batch_item_t* out_items, uint8_t* out_count)
 {
-    if (type == 0 || !value || len == 0 || len > 254)
+    if (!g_nkv.initialized || !keys || key_count == 0 || !out_items || !out_count)
         return NKV_ERR_INVALID;
 
-    /* 先查找并删除相同类型的旧 TLV */
-    nkv_entry_t old_entry;
-    uint32_t    old_addr = find_tlv(type, &old_entry);
-    if (old_addr != 0 && old_entry.val_len > 1)
+    *out_count            = 0;
+    uint8_t success_count = 0;
+
+    for (uint8_t i = 0; i < key_count; i++)
     {
-        update_entry_state(old_addr, NKV_STATE_DELETED);
-    }
-
-    /* 追加写入新 TLV */
-    uint8_t data[256];
-    data[0] = type;
-    memcpy(data + 1, value, len);
-    return nkv_append_entry("", data, len + 1);
-}
-
-nkv_err_t nkv_tlv_get(uint8_t type, void* buf, uint8_t size, uint8_t* out_len)
-{
-    if (type == 0 || !buf || size == 0)
-        return NKV_ERR_INVALID;
-
-    nkv_entry_t entry;
-    uint32_t    addr = find_tlv(type, &entry);
-    if (addr == 0 || entry.val_len <= 1)
-        return NKV_ERR_NOT_FOUND;
-
-    uint8_t len      = entry.val_len - 1;
-    uint8_t read_len = (len < size) ? len : size;
-
-    if (g_nkv.flash.read(addr + NKV_HEADER_SIZE + 1, buf, read_len) != 0)
-        return NKV_ERR_FLASH;
-
-    if (out_len)
-        *out_len = read_len;
-    return NKV_OK;
-}
-
-nkv_err_t nkv_tlv_del(uint8_t type)
-{
-    if (type == 0)
-        return NKV_ERR_INVALID;
-
-    /* 查找并删除相同类型的 TLV */
-    nkv_entry_t old_entry;
-    uint32_t    old_addr = find_tlv(type, &old_entry);
-    if (old_addr != 0 && old_entry.val_len > 1)
-    {
-        update_entry_state(old_addr, NKV_STATE_DELETED);
-        return NKV_OK;
-    }
-    return NKV_ERR_NOT_FOUND;
-}
-
-uint8_t nkv_tlv_exists(uint8_t type)
-{
-    if (type == 0)
-        return 0;
-    nkv_entry_t entry;
-    uint32_t    addr = find_tlv(type, &entry);
-    return (addr != 0 && entry.val_len > 1);
-}
-
-/* TLV默认值 */
-void nkv_tlv_set_defaults(const nkv_tlv_default_t* defs, uint16_t count)
-{
-    g_tlv_defaults      = defs;
-    g_tlv_default_count = count;
-
-    nkv_sync_version();
-}
-
-static const nkv_tlv_default_t* find_tlv_default(uint8_t type)
-{
-    if (!g_tlv_defaults)
-        return NULL;
-    for (uint16_t i = 0; i < g_tlv_default_count; i++)
-        if (g_tlv_defaults[i].type == type)
-            return &g_tlv_defaults[i];
-    return NULL;
-}
-
-nkv_err_t nkv_tlv_get_default(uint8_t type, void* buf, uint8_t size, uint8_t* out_len)
-{
-    if (nkv_tlv_get(type, buf, size, out_len) == NKV_OK)
-        return NKV_OK;
-
-    const nkv_tlv_default_t* def = find_tlv_default(type);
-    if (!def)
-        return NKV_ERR_NOT_FOUND;
-
-    uint8_t len = (def->len < size) ? def->len : size;
-    memcpy(buf, def->value, len);
-    if (out_len)
-        *out_len = len;
-    return NKV_OK;
-}
-
-nkv_err_t nkv_tlv_reset_type(uint8_t type)
-{
-    const nkv_tlv_default_t* def = find_tlv_default(type);
-    if (!def)
-        return NKV_ERR_NOT_FOUND;
-    return nkv_tlv_set(type, def->value, def->len);
-}
-
-nkv_err_t nkv_tlv_reset_all(void)
-{
-    if (!g_tlv_defaults)
-        return NKV_OK;
-    for (uint16_t i = 0; i < g_tlv_default_count; i++)
-    {
-        nkv_err_t err = nkv_tlv_set(g_tlv_defaults[i].type, g_tlv_defaults[i].value, g_tlv_defaults[i].len);
-        if (err != NKV_OK)
-            return err;
-    }
-    return NKV_OK;
-}
-
-/* TLV迭代器 */
-void nkv_tlv_iter_init(nkv_tlv_iter_t* iter)
-{
-    if (!iter)
-        return;
-    iter->sector_idx    = 0;
-    iter->sector_offset = ALIGNED_HDR_SIZE;
-    iter->finished      = 0;
-}
-
-uint8_t nkv_tlv_iter_next(nkv_tlv_iter_t* iter, nkv_tlv_entry_t* info)
-{
-    if (!iter || iter->finished || !info)
-        return 0;
-
-    while (iter->sector_idx < g_nkv.flash.sector_count)
-    {
-        if (!nkv_is_sector_valid(iter->sector_idx))
-        {
-            iter->sector_idx++;
-            iter->sector_offset = ALIGNED_HDR_SIZE;
+        if (!keys[i])
             continue;
-        }
 
-        uint32_t sector = g_nkv.flash.base + iter->sector_idx * g_nkv.flash.sector_size;
+        nkv_entry_t entry;
+        uint32_t    addr = find_key(keys[i], &entry);
+        if (addr == 0 || entry.val_len == 0)
+            continue;
+        if (!ENTRY_VALID(entry))
+            continue;
 
-        while (iter->sector_offset <= g_nkv.flash.sector_size - ALIGN(NKV_HEADER_SIZE))
-        {
-            uint32_t    addr = sector + iter->sector_offset;
-            nkv_entry_t entry;
+        /* 读取值到输出缓冲区（每个条目独立存储） */
+        if (!out_items[success_count].value || out_items[success_count].len < entry.val_len)
+            continue;
 
-            if (g_nkv.flash.read(addr, (uint8_t*) &entry, sizeof(nkv_entry_t)) != 0)
-                break;
-            if (entry.state == NKV_STATE_ERASED)
-                break;
+        nkv_err_t err = nkv_record_read_value(addr,
+                                              &entry,
+                                              (void*) out_items[success_count].value,
+                                              out_items[success_count].len,
+                                              NULL);
+        if (err != NKV_OK)
+            continue;
 
-            iter->sector_offset += ENTRY_SIZE(entry);
+        /* 填充输出结构 */
+        out_items[success_count].key = keys[i];
+        out_items[success_count].len = entry.val_len;
+        success_count++;
 
-            if ((entry.state == NKV_STATE_VALID || entry.state == NKV_STATE_PRE_DEL) && entry.key_len == 0 &&
-                entry.val_len > 1)
-            {
-                uint8_t type;
-                if (g_nkv.flash.read(addr + NKV_HEADER_SIZE, &type, 1) == 0)
-                {
-                    info->type       = type;
-                    info->len        = entry.val_len - 1;
-                    info->flash_addr = addr + NKV_HEADER_SIZE + 1;
-                    return 1;
-                }
-            }
-        }
-        iter->sector_idx++;
-        iter->sector_offset = ALIGNED_HDR_SIZE;
+        if (success_count >= key_count)
+            break;
     }
 
-    iter->finished = 1;
-    return 0;
+    *out_count = success_count;
+    return (success_count > 0) ? NKV_OK : NKV_ERR_NOT_FOUND;
 }
 
-nkv_err_t nkv_tlv_iter_read(const nkv_tlv_entry_t* info, void* buf, uint8_t size)
+#if NKV_NS_ENABLE
+/* 构建完整 key: "ns:key" */
+static uint8_t build_ns_key(const char* ns, const char* key, char* out, uint8_t out_size)
 {
-    if (!info || !buf || size == 0)
-        return NKV_ERR_INVALID;
-    uint8_t len = (info->len < size) ? info->len : size;
-    if (g_nkv.flash.read(info->flash_addr, buf, len) != 0)
-        return NKV_ERR_FLASH;
-    return NKV_OK;
+    uint8_t ns_len  = strlen(ns);
+    uint8_t key_len = strlen(key);
+    if (ns_len >= NKV_NS_MAX_LEN || key_len >= NKV_MAX_KEY_LEN - ns_len - 1)
+        return 0;
+    if (ns_len + 1 + key_len + 1 > out_size)
+        return 0;
+
+    memcpy(out, ns, ns_len);
+    out[ns_len] = NKV_NS_SEPARATOR;
+    memcpy(out + ns_len + 1, key, key_len);
+    out[ns_len + 1 + key_len] = '\0';
+    return ns_len + 1 + key_len;
 }
 
-/* TLV统计 */
-void nkv_tlv_stats(uint16_t* count, uint32_t* used)
+nkv_err_t nkv_set_ns(const char* ns, const char* key, const void* value, uint8_t len)
 {
-    uint16_t c = 0;
-    uint32_t u = 0;
-
-    nkv_tlv_iter_t  iter;
-    nkv_tlv_entry_t info;
-    nkv_tlv_iter_init(&iter);
-
-    while (nkv_tlv_iter_next(&iter, &info))
-    {
-        c++;
-        u += 7 + info.len; /* 头4B + 类型1B + 值NB + CRC2B */
-    }
-
-    if (count)
-        *count = c;
-    if (used)
-        *used = u;
-}
-
-uint8_t nkv_tlv_has_data(void)
-{
-    nkv_tlv_iter_t  iter;
-    nkv_tlv_entry_t info;
-    nkv_tlv_iter_init(&iter);
-    return nkv_tlv_iter_next(&iter, &info);
-}
-
-/* TLV历史记录 */
-nkv_err_t nkv_tlv_get_history(uint8_t type, nkv_tlv_history_t* history, uint8_t max, uint8_t* count)
-{
-    if (type == 0 || !history || max == 0)
+    if (!ns || !key)
         return NKV_ERR_INVALID;
 
-    nkv_tlv_history_t tmp[32];
-    uint8_t           n = 0;
-
-    nkv_tlv_iter_t  iter;
-    nkv_tlv_entry_t info;
-    nkv_tlv_iter_init(&iter);
-
-    while (nkv_tlv_iter_next(&iter, &info) && n < 32)
-    {
-        if (info.type == type)
-        {
-            tmp[n].type        = type;
-            tmp[n].len         = info.len;
-            tmp[n].flash_addr  = info.flash_addr;
-            tmp[n].write_order = info.flash_addr;
-            n++;
-        }
-    }
-
-    /* 按写入顺序排序(最新在前) */
-    for (uint8_t i = 1; i < n; i++)
-    {
-        nkv_tlv_history_t t = tmp[i];
-        int8_t            j = i - 1;
-        while (j >= 0 && tmp[j].write_order < t.write_order)
-        {
-            tmp[j + 1] = tmp[j];
-            j--;
-        }
-        tmp[j + 1] = t;
-    }
-
-    uint8_t copy = (n < max) ? n : max;
-    for (uint8_t i = 0; i < copy; i++)
-        history[i] = tmp[i];
-    if (count)
-        *count = copy;
-
-    return NKV_OK;
-}
-
-nkv_err_t nkv_tlv_read_history(const nkv_tlv_history_t* entry, void* buf, uint8_t size)
-{
-    if (!entry || !buf || size == 0)
-        return NKV_ERR_INVALID;
-    uint8_t len = (entry->len < size) ? entry->len : size;
-    if (g_nkv.flash.read(entry->flash_addr, buf, len) != 0)
-        return NKV_ERR_FLASH;
-    return NKV_OK;
-}
-
-/* TLV保留策略 */
-#if NKV_TLV_RETENTION_ENABLE
-nkv_err_t nkv_tlv_set_retention(uint8_t type, uint16_t keep)
-{
-    if (type == 0)
+    char full_key[NKV_MAX_KEY_LEN];
+    if (!build_ns_key(ns, key, full_key, sizeof(full_key)))
         return NKV_ERR_INVALID;
 
-    /* 查找并更新现有策略 */
-    for (uint8_t i = 0; i < g_tlv_retention_count; i++)
-    {
-        if (g_tlv_retention[i].type == type)
-        {
-            g_tlv_retention[i].keep_count = keep;
-            return NKV_OK;
-        }
-    }
-
-    /* 新增策略 */
-    if (g_tlv_retention_count >= NKV_TLV_RETENTION_MAX)
-        return NKV_ERR_INVALID;
-    g_tlv_retention[g_tlv_retention_count].type       = type;
-    g_tlv_retention[g_tlv_retention_count].keep_count = keep;
-    g_tlv_retention_count++;
-    return NKV_OK;
+    return nkv_set(full_key, value, len);
 }
 
-void nkv_tlv_clear_retention(uint8_t type)
+nkv_err_t nkv_get_ns(const char* ns, const char* key, void* buf, uint8_t size, uint8_t* out_len)
 {
-    for (uint8_t i = 0; i < g_tlv_retention_count; i++)
+    if (!ns || !key || !buf)
+        return NKV_ERR_INVALID;
+
+    char full_key[NKV_MAX_KEY_LEN];
+    if (!build_ns_key(ns, key, full_key, sizeof(full_key)))
+        return NKV_ERR_INVALID;
+
+    return nkv_get(full_key, buf, size, out_len);
+}
+
+nkv_err_t nkv_del_ns(const char* ns, const char* key)
+{
+    if (!ns || !key)
+        return NKV_ERR_INVALID;
+
+    char full_key[NKV_MAX_KEY_LEN];
+    if (!build_ns_key(ns, key, full_key, sizeof(full_key)))
+        return NKV_ERR_INVALID;
+
+    return nkv_del(full_key);
+}
+
+/* 命名空间删除上下文 */
+typedef struct
+{
+    char    keys[NKV_FOREACH_MAX_KEYS][NKV_MAX_KEY_LEN];
+    uint8_t count;
+} ns_del_ctx_t;
+
+/* 收集命名空间 key 的回调 */
+static uint8_t ns_collect_keys_cb(const char* key, const void* value, uint8_t val_len, void* ctx)
+{
+    (void) value;
+    (void) val_len;
+    ns_del_ctx_t* del_ctx = (ns_del_ctx_t*) ctx;
+
+    if (del_ctx->count >= NKV_FOREACH_MAX_KEYS)
+        return 1; /* 停止收集，缓冲区已满 */
+
+    strncpy(del_ctx->keys[del_ctx->count], key, NKV_MAX_KEY_LEN - 1);
+    del_ctx->keys[del_ctx->count][NKV_MAX_KEY_LEN - 1] = '\0';
+    del_ctx->count++;
+    return 0; /* 继续收集 */
+}
+
+nkv_err_t nkv_del_ns_all(const char* ns)
+{
+    if (!ns)
+        return NKV_ERR_INVALID;
+
+    uint8_t ns_len = strlen(ns);
+    if (ns_len >= NKV_NS_MAX_LEN)
+        return NKV_ERR_INVALID;
+
+    /* 第一阶段：收集所有匹配的 key（不在遍历中修改） */
+    ns_del_ctx_t del_ctx = {0};
+    nkv_err_t    err     = nkv_foreach_ns(ns, ns_collect_keys_cb, &del_ctx);
+
+    if (err != NKV_OK || del_ctx.count == 0)
+        return NKV_ERR_NOT_FOUND;
+
+    /* 第二阶段：批量删除收集到的 key */
+    nkv_err_t result = NKV_ERR_NOT_FOUND;
+    for (uint8_t i = 0; i < del_ctx.count; i++)
     {
-        if (g_tlv_retention[i].type == type)
-        {
-            for (uint8_t j = i; j < g_tlv_retention_count - 1; j++)
-                g_tlv_retention[j] = g_tlv_retention[j + 1];
-            g_tlv_retention_count--;
-            return;
-        }
+        err = nkv_del_ns(ns, del_ctx.keys[i]);
+        if (err == NKV_OK)
+            result = NKV_OK;
     }
+
+    return result;
+}
+
+uint8_t nkv_exists_ns(const char* ns, const char* key)
+{
+    if (!ns || !key)
+        return 0;
+
+    char full_key[NKV_MAX_KEY_LEN];
+    if (!build_ns_key(ns, key, full_key, sizeof(full_key)))
+        return 0;
+
+    return nkv_exists(full_key);
+}
+
+/* 命名空间遍历回调上下文 */
+typedef struct
+{
+    const char*       ns;
+    uint8_t           ns_len;
+    nkv_ns_foreach_fn user_cb;
+    void*             user_ctx;
+} ns_foreach_ctx_t;
+
+/* 内部回调：过滤命名空间 */
+static uint8_t ns_foreach_filter(const char* key, const void* value, uint8_t val_len, void* ctx)
+{
+    ns_foreach_ctx_t* ns_ctx = (ns_foreach_ctx_t*) ctx;
+
+    /* 检查是否匹配命名空间前缀 */
+    uint8_t key_len = strlen(key);
+    if (key_len <= ns_ctx->ns_len + 1)
+        return 0; /* 继续遍历 */
+    if (memcmp(key, ns_ctx->ns, ns_ctx->ns_len) != 0 || key[ns_ctx->ns_len] != NKV_NS_SEPARATOR)
+        return 0; /* 继续遍历 */
+
+    /* 提取短 key（去掉命名空间前缀） */
+    const char* short_key = key + ns_ctx->ns_len + 1;
+
+    /* 调用用户回调 */
+    return ns_ctx->user_cb(short_key, value, val_len, ns_ctx->user_ctx);
+}
+
+nkv_err_t nkv_foreach_ns(const char* ns, nkv_ns_foreach_fn cb, void* ctx)
+{
+    if (!g_nkv.initialized || !ns || !cb)
+        return NKV_ERR_INVALID;
+
+    uint8_t ns_len = strlen(ns);
+    if (ns_len >= NKV_NS_MAX_LEN)
+        return NKV_ERR_INVALID;
+
+    ns_foreach_ctx_t ns_ctx = {.ns = ns, .ns_len = ns_len, .user_cb = cb, .user_ctx = ctx};
+
+    return nkv_foreach(ns_foreach_filter, &ns_ctx);
 }
 #endif

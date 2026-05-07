@@ -1,8 +1,8 @@
 /**
  * @file NanoKV.h
- * @brief NanoKV - 轻量级嵌入式KV/TLV存储库
- * @version 3.0
- * @date 2026-01-18
+ * @brief NanoKV - 轻量级嵌入式KV存储库
+ * @version 4.0
+ * @date 2026-03-15
  *
  * @details 特性介绍：
  * - 追加写入：无需擦除即可更新，减少Flash磨损
@@ -31,15 +31,17 @@
 #endif
 
 /* ==================== 常量定义 ==================== */
-#define NKV_MAGIC           0x4B56 /* 扇区魔数 "KV" */
-#define NKV_STATE_ERASED    0xFFFF /* 已擦除状态 (1111 1111 1111 1111) */
-#define NKV_STATE_WRITING   0xFFFE /* 写入中状态 (1111 1111 1111 1110) */
-#define NKV_STATE_VALID     0xFFFC /* 有效状态   (1111 1111 1111 1100) */
-#define NKV_STATE_PRE_DEL   0xFFF8 /* 预删除状态 (1111 1111 1111 1000) */
-#define NKV_STATE_DELETED   0x0000 /* 已删除状态 (0000 0000 0000 0000) */
-#define NKV_HEADER_SIZE     6      /* 条目头大小 (state + key_len + val_len + key_hash + reserved) */
-#define NKV_CRC_SIZE        2      /* CRC校验大小 */
-#define NKV_SECTOR_HDR_SIZE 4      /* 扇区头大小 */
+#define NKV_MAGIC               0x4B56 /* 扇区魔数 "KV" */
+#define NKV_STATE_ERASED        0xFFFF /* 已擦除状态 (1111 1111 1111 1111) */
+#define NKV_STATE_WRITING       0xFFFE /* 写入中状态 (1111 1111 1111 1110) */
+#define NKV_STATE_VALID         0xFFFC /* 有效状态   (1111 1111 1111 1100) */
+#define NKV_STATE_PRE_DEL       0xFFF8 /* 预删除状态 (1111 1111 1111 1000) */
+#define NKV_STATE_DELETED       0x0000 /* 已删除状态 (0000 0000 0000 0000) */
+#define NKV_HEADER_SIZE         6      /* 条目头大小 (state + key_len + val_len + key_hash + reserved) */
+#define NKV_CRC_SIZE            2      /* CRC校验大小 */
+#define NKV_SECTOR_HDR_SIZE     4      /* 扇区头大小 */
+#define NKV_MAX_TRACKED_SECTORS 16     /* 最大跟踪扇区数（磨损均衡统计） */
+#define NKV_FOREACH_MAX_KEYS    64     /* foreach 最大处理键数 */
 
 /* ==================== 错误码 ==================== */
 typedef enum
@@ -78,6 +80,9 @@ typedef struct
     const void* value;
     uint8_t     len;
 } nkv_default_t;
+
+/* 版本迁移回调：old_ver -> new_ver，用户在回调中处理数据转换 */
+typedef nkv_err_t (*nkv_migrate_fn)(uint32_t old_ver, uint32_t new_ver);
 
 /* Flash操作回调 */
 typedef int (*nkv_read_fn)(uint32_t addr, uint8_t* buf, uint32_t len);
@@ -123,6 +128,15 @@ typedef struct
 } nkv_cache_t;
 #endif
 
+/* ==================== 磨损均衡统计结构 ==================== */
+typedef struct
+{
+    uint32_t erase_count[NKV_MAX_TRACKED_SECTORS]; /* 各扇区擦除次数 */
+    uint32_t total_erases;                         /* 总擦除次数 */
+    uint32_t max_erase;                            /* 最大擦除次数 */
+    uint32_t min_erase;                            /* 最小擦除次数 */
+} nkv_wear_stats_t;
+
 /* ==================== 主实例结构 ==================== */
 typedef struct
 {
@@ -131,6 +145,9 @@ typedef struct
     uint8_t         active_sector;
     uint16_t        sector_seq;
     uint32_t        write_offset;
+    uint32_t        erase_count[NKV_MAX_TRACKED_SECTORS]; /* 各扇区擦除次数 */
+    uint32_t        gc_count;                             /* GC执行总次数 */
+    uint32_t        write_count;                          /* 总写入次数 */
 #if NKV_INCREMENTAL_GC
     uint8_t  gc_src_sector;
     uint32_t gc_src_offset;
@@ -139,10 +156,26 @@ typedef struct
 #endif
     const nkv_default_t* defaults;
     uint16_t             default_count;
+    nkv_migrate_fn       migrate_cb; /* 版本迁移回调 */
 #if NKV_CACHE_ENABLE
     nkv_cache_t cache;
 #endif
 } nkv_instance_t;
+
+/* ==================== 统计信息结构 ==================== */
+typedef struct
+{
+    uint32_t used_bytes;      /* 活动扇区已用字节 */
+    uint32_t total_bytes;     /* 总存储字节 */
+    uint8_t  active_sector;   /* 当前活动扇区 */
+    uint16_t sector_seq;      /* 当前扇区序号 */
+    uint8_t  valid_sectors;   /* 有效扇区数 */
+    uint8_t  free_sectors;    /* 空闲扇区数 */
+    uint32_t valid_entries;   /* 有效KV条目数（需扫描） */
+    uint32_t deleted_entries; /* 已删除条目数（需扫描） */
+    uint32_t gc_count;        /* GC执行总次数 */
+    uint32_t write_count;     /* 总写入次数 */
+} nkv_stats_t;
 
 /* ==================== KV API ==================== */
 
@@ -151,14 +184,20 @@ nkv_err_t nkv_internal_init(const nkv_flash_ops_t* ops); /* 内部初始化 */
 nkv_err_t nkv_scan(void);                                /* 扫描并恢复状态 */
 nkv_err_t nkv_format(void);                              /* 格式化存储区 */
 
+/* 遍历回调：返回 0 继续，非 0 停止 */
+typedef uint8_t (*nkv_foreach_fn)(const char* key, const void* value, uint8_t val_len, void* ctx);
+
 /* 基础操作 */
 nkv_err_t nkv_set(const char* key, const void* value, uint8_t len);            /* 设置键值 */
 nkv_err_t nkv_get(const char* key, void* buf, uint8_t size, uint8_t* out_len); /* 获取键值 */
 nkv_err_t nkv_del(const char* key);                                            /* 删除键 */
 uint8_t   nkv_exists(const char* key);                                         /* 检查键是否存在 */
 void      nkv_get_usage(uint32_t* used, uint32_t* total);                      /* 获取使用情况 */
+void      nkv_get_stats(nkv_stats_t* stats);                                   /* 获取详细统计信息 */
+nkv_err_t nkv_foreach(nkv_foreach_fn cb, void* ctx);                           /* 遍历所有键值对 */
 
 /* 默认值支持 */
+void                 nkv_set_migrate_cb(nkv_migrate_fn cb);
 void                 nkv_set_defaults(const nkv_default_t* defs, uint16_t count);
 nkv_err_t            nkv_get_default(const char* key, void* buf, uint8_t size, uint8_t* out_len);
 const nkv_default_t* nkv_find_default(const char* key);
@@ -168,6 +207,10 @@ nkv_err_t            nkv_reset_all(void);
 /* 内部函数导出 */
 nkv_instance_t* nkv_get_instance(void);
 uint8_t         nkv_is_sector_valid(uint8_t idx);
+
+/* Record 编解码层接口 */
+uint32_t  nkv_record_encode(uint8_t* buf, const char* key, uint8_t key_len, const void* val, uint8_t val_len);
+nkv_err_t nkv_record_read_value(uint32_t addr, const nkv_entry_t* entry, void* buf, uint8_t size, uint8_t* out_len);
 
 /* ==================== 增量GC API ==================== */
 #if NKV_INCREMENTAL_GC
@@ -181,90 +224,89 @@ void nkv_cache_stats(nkv_cache_stats_t* stats);
 void nkv_cache_clear(void);
 #endif
 
+/* ==================== 磨损均衡统计API ==================== */
+void nkv_get_wear_stats(nkv_wear_stats_t* stats);
+
 /* ==================== 默认值辅助宏 ==================== */
 #define NKV_DEFAULT_SIZE(t)   (sizeof(t) / sizeof((t)[0]))
 #define NKV_DEF_STR(k, v)     {.key = (k), .value = (v), .len = sizeof(v) - 1}
 #define NKV_DEF_INT(k, v)     {.key = (k), .value = &(uint32_t) {v}, .len = sizeof(uint32_t)}
 #define NKV_DEF_DATA(k, v, l) {.key = (k), .value = (v), .len = (l)}
 
-/* ==================== TLV扩展 ==================== */
+/* ==================== 类型化便捷接口 ==================== */
+static inline nkv_err_t nkv_set_i32(const char* key, int32_t val)
+{
+    return nkv_set(key, &val, sizeof(val));
+}
 
-/* TLV类型范围 */
-#define TLV_TYPE_RESERVED 0x00
-#define TLV_TYPE_APP_MIN  0x01
-#define TLV_TYPE_APP_MAX  0x7F
-#define TLV_TYPE_SYS_MIN  0x80
-#define TLV_TYPE_SYS_MAX  0xFF
+static inline nkv_err_t nkv_get_i32(const char* key, int32_t* out)
+{
+    return nkv_get(key, out, sizeof(*out), NULL);
+}
 
-/* TLV默认值 */
+static inline nkv_err_t nkv_set_u32(const char* key, uint32_t val)
+{
+    return nkv_set(key, &val, sizeof(val));
+}
+
+static inline nkv_err_t nkv_get_u32(const char* key, uint32_t* out)
+{
+    return nkv_get(key, out, sizeof(*out), NULL);
+}
+
+static inline nkv_err_t nkv_set_u16(const char* key, uint16_t val)
+{
+    return nkv_set(key, &val, sizeof(val));
+}
+
+static inline nkv_err_t nkv_get_u16(const char* key, uint16_t* out)
+{
+    return nkv_get(key, out, sizeof(*out), NULL);
+}
+
+static inline nkv_err_t nkv_set_u8(const char* key, uint8_t val)
+{
+    return nkv_set(key, &val, sizeof(val));
+}
+
+static inline nkv_err_t nkv_get_u8(const char* key, uint8_t* out)
+{
+    return nkv_get(key, out, sizeof(*out), NULL);
+}
+
+static inline nkv_err_t nkv_set_str(const char* key, const char* str)
+{
+    return nkv_set(key, str, (uint8_t) strlen(str));
+}
+
+static inline nkv_err_t nkv_get_str(const char* key, char* buf, uint8_t size, uint8_t* out_len)
+{
+    return nkv_get(key, buf, size, out_len);
+}
+
+/* ==================== 批量操作结构 ==================== */
 typedef struct
 {
-    uint8_t     type;
+    const char* key;
     const void* value;
     uint8_t     len;
-} nkv_tlv_default_t;
+} nkv_batch_item_t;
 
-/* TLV迭代器 */
-typedef struct
-{
-    uint8_t  sector_idx;
-    uint32_t sector_offset;
-    uint8_t  finished;
-} nkv_tlv_iter_t;
+/* 批量操作 */
+nkv_err_t nkv_set_multi(const nkv_batch_item_t* items, uint8_t count);
+nkv_err_t nkv_get_multi(const char** keys, uint8_t key_count, nkv_batch_item_t* out_items, uint8_t* out_count);
 
-/* TLV条目信息 */
-typedef struct
-{
-    uint8_t  type;
-    uint8_t  len;
-    uint32_t flash_addr;
-} nkv_tlv_entry_t;
+#if NKV_NS_ENABLE
+/* 命名空间操作 */
+nkv_err_t nkv_set_ns(const char* ns, const char* key, const void* value, uint8_t len);
+nkv_err_t nkv_get_ns(const char* ns, const char* key, void* buf, uint8_t size, uint8_t* out_len);
+nkv_err_t nkv_del_ns(const char* ns, const char* key);
+nkv_err_t nkv_del_ns_all(const char* ns);
+uint8_t   nkv_exists_ns(const char* ns, const char* key);
 
-/* TLV历史记录 */
-typedef struct
-{
-    uint8_t  type;
-    uint8_t  len;
-    uint32_t flash_addr;
-    uint32_t write_order;
-} nkv_tlv_history_t;
-
-/* TLV基础API */
-nkv_err_t nkv_tlv_set(uint8_t type, const void* value, uint8_t len);
-nkv_err_t nkv_tlv_get(uint8_t type, void* buf, uint8_t size, uint8_t* out_len);
-nkv_err_t nkv_tlv_del(uint8_t type);
-uint8_t   nkv_tlv_exists(uint8_t type);
-
-/* TLV默认值API */
-void      nkv_tlv_set_defaults(const nkv_tlv_default_t* defs, uint16_t count);
-nkv_err_t nkv_tlv_get_default(uint8_t type, void* buf, uint8_t size, uint8_t* out_len);
-nkv_err_t nkv_tlv_reset_type(uint8_t type);
-nkv_err_t nkv_tlv_reset_all(void);
-
-/* TLV迭代器API */
-void      nkv_tlv_iter_init(nkv_tlv_iter_t* iter);
-uint8_t   nkv_tlv_iter_next(nkv_tlv_iter_t* iter, nkv_tlv_entry_t* info);
-nkv_err_t nkv_tlv_iter_read(const nkv_tlv_entry_t* info, void* buf, uint8_t size);
-
-/* TLV工具函数 */
-void    nkv_tlv_stats(uint16_t* count, uint32_t* used);
-uint8_t nkv_tlv_has_data(void);
-
-/* TLV历史记录API */
-nkv_err_t nkv_tlv_get_history(uint8_t type, nkv_tlv_history_t* history, uint8_t max, uint8_t* count);
-nkv_err_t nkv_tlv_read_history(const nkv_tlv_history_t* entry, void* buf, uint8_t size);
-
-/* TLV保留策略API */
-#if NKV_TLV_RETENTION_ENABLE
-nkv_err_t nkv_tlv_set_retention(uint8_t type, uint16_t keep_newest);
-void      nkv_tlv_clear_retention(uint8_t type);
+/* 遍历指定命名空间 */
+typedef uint8_t (*nkv_ns_foreach_fn)(const char* key, const void* value, uint8_t val_len, void* ctx);
+nkv_err_t nkv_foreach_ns(const char* ns, nkv_ns_foreach_fn cb, void* ctx);
 #endif
-
-/* TLV辅助宏 */
-#define NKV_TLV_DEF_U8(t, v)      {.type = t, .value = &(uint8_t) {v}, .len = 1}
-#define NKV_TLV_DEF_U16(t, v)     {.type = t, .value = &(uint16_t) {v}, .len = 2}
-#define NKV_TLV_DEF_U32(t, v)     {.type = t, .value = &(uint32_t) {v}, .len = 4}
-#define NKV_TLV_DEF_DATA(t, p, l) {.type = t, .value = p, .len = l}
-#define NKV_TLV_DEFAULT_SIZE(t)   (sizeof(t) / sizeof((t)[0]))
 
 #endif /* __NANOKV_H */
