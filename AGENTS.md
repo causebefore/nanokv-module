@@ -4,7 +4,7 @@
 
 ## 项目边界
 
-- 当前实现为 C11 的 NanoKV 1.0（v5 介质格式）和 NanoLog v1，分别使用 `nkv_*` 和 `nlog_*` 接口。项目目录名沿用 MicroKV。
+- 当前实现为 C11 的 NanoKV 1.0（v5 介质格式）和 NanoLog v1，分别使用 `nkv_*` 和 `nlog_*` 接口。仓库和项目目录名为 `nanokv-module`。
 - `docs/MicroKV_v1_design.md` 是未实现的替代方案。修改现有代码时保持公开接口和 Flash 布局兼容，变更格式前说明迁移方案。
 - `include/` 放 API 和配置，`src/` 放核心实现，`port/` 放平台适配。硬件约束和首次接入步骤见 [README.md](README.md)。
 - `Unity/` 是固定版本的上游子模块，`tests/unity/` 是本项目维护的测试。不要编辑上游文件或提交本机构建产物、分析结果、自动生成的 IDE 索引。

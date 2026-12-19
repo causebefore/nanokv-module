@@ -43,6 +43,13 @@ NanoLog 是配套的环形缓冲区追加日志模块，适用于 MCU Flash 上�
 
 ## 构建与测试
 
+首次获取源码时，在项目父目录执行以下命令。
+
+```sh
+git clone https://github.com/causebefore/nanokv-module.git
+cd nanokv-module
+```
+
 推荐用 Bash 和 Clang 运行完整回归。首次检出需要初始化仓库锁定的 Unity 依赖。使用独立的 Unity 工作目录时，如果本地已具备对应提交，可直接执行脚本，无需切换版本。
 
 ```bash
