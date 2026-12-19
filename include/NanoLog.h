@@ -37,7 +37,7 @@ extern "C"
 #define NLOG_SECTOR_HDR_SIZE 4      /* 扇区头: magic(2) + seq(2) */
 #define NLOG_MAX_DATA_LEN    200    /* 单条日志最大数据长度 */
 #ifndef NLOG_VERIFY_ON_READ
-    #define NLOG_VERIFY_ON_READ 1   /* 读取时校验CRC：0=禁用, 1=启用 */
+    #define NLOG_VERIFY_ON_READ 1 /* 读取时校验CRC：0=禁用, 1=启用 */
 #endif
 
     /* ==================== 日志级别 ==================== */

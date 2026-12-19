@@ -28,34 +28,53 @@ NanoLog 是配套的环形缓冲区追加日志模块，适用于 MCU Flash 上�
 
 ## 项目结构
 
-- `NanoKV.h/c`：KV 核心逻辑实现，包含读取、GC 驱动及缓存管理。
-- `NanoKV_cfg.h`：编译配置文件，用于定制模块功能。
-- `NanoKV_port.h/c`：移植层接口，定义了底层 Flash 操作（读、写、擦除）。
-- `NanoKV_test.c`：KV 测试套件（27 个测试），内存模拟 Flash。
-- `NanoLog.h/c`：环形日志模块实现，包含写入、迭代、统计。
-- `NanoLog_test.c`：日志测试套件（14 个测试），内存模拟 Flash。
+- `include/`：公共头文件与配置文件。
+  - `NanoKV.h` / `NanoKV_cfg.h` / `NanoKV_port.h`
+  - `NanoLog.h`
+- `src/`：核心实现。
+  - `NanoKV.c`
+  - `NanoLog.c`
+- `port/`：平台移植层，提供底层 Flash 读、写、擦除适配。
+- `tests/`：桌面测试套件，使用内存模拟 Flash。
+  - `NanoKV_test.c`
+  - `NanoLog_test.c`
+  - `unity/`：Unity 版本测试样例与配置。
+- `build/`：本地构建产物和静态分析输出，不作为源码维护。
 
 ## 构建与测试
 
 工具链：Clang (LLVM)，无构建系统，单文件编译。
 
-```bash
+```powershell
+# 创建本地构建目录
+New-Item -ItemType Directory -Force build | Out-Null
+
 # 构建 NanoKV 测试
-clang -g NanoKV_test.c NanoKV.c NanoKV_port.c -o NanoKV_test.exe
+clang -g -I include tests/NanoKV_test.c src/NanoKV.c port/NanoKV_port.c -o build/NanoKV_test.exe
 
 # 构建 NanoLog 测试
-clang -g NanoLog_test.c NanoLog.c -o NanoLog_test.exe
+clang -g -I include tests/NanoLog_test.c src/NanoLog.c -o build/NanoLog_test.exe
 
 # 运行测试
-./NanoKV_test.exe
-./NanoLog_test.exe
+./build/NanoKV_test.exe
+./build/NanoLog_test.exe
 ```
+
+## MCU 验证建议
+
+桌面测试使用 RAM 模拟 NOR Flash 的 1->0 写入语义，适合验证数据结构、CRC、GC 和掉电恢复逻辑。
+上板前仍建议在目标 MCU 上做硬件在环测试，重点覆盖：
+
+- Flash driver 的地址边界、擦除粒度、写入对齐和返回值。
+- 真实掉电/复位时序：写 entry、提交 VALID、删除旧 entry、GC 迁移、扇区头写入。
+- 擦写寿命与时延：扇区擦除耗时、写入阻塞时间、任务调度是否能接受。
+- 编译器/架构差异：优化等级、字节序、未对齐访问策略和中断并发访问。
 
 ## 快速开始
 
 ### 1. 硬件适配
 
-在 `NanoKV_port.c` 中实现底层 Flash 读写擦除接口：
+在 `port/NanoKV_port.c` 中实现底层 Flash 读写擦除接口。以下示例为 KV 和日志各预留两个 128 KiB 扇区。KV 使用 `0x08080000` 至 `0x080BFFFF`，日志使用 `0x080C0000` 至 `0x080FFFFF`。请先核对设备容量、扇区边界和固件布局，确保两个分区互不重叠，且不占用程序空间。
 
 ```c
 static const nkv_flash_ops_t g_flash_ops = {
@@ -64,7 +83,7 @@ static const nkv_flash_ops_t g_flash_ops = {
     .erase        = my_flash_erase,
     .base         = 0x08080000,
     .sector_size  = 128 * 1024,
-    .sector_count = 4,
+    .sector_count = 2,
     .align        = 4 // 根据硬件要求设置对齐字节
 };
 ```
@@ -78,11 +97,16 @@ if (nkv_init() == NKV_OK) {
 }
 
 // 日志初始化
-nlog_cfg_t log_cfg = {
-    .ops          = &g_flash_ops,  // 复用 NanoKV 的 Flash 操作
+nkv_flash_ops_t log_ops = {
+    .read         = my_log_flash_read,
+    .write        = my_log_flash_write,
+    .erase        = my_log_flash_erase,
+    .base         = 0x080C0000,
+    .sector_size  = 128 * 1024,
     .sector_count = 2,
+    .align        = 4,
 };
-nlog_init(&log_cfg);
+nlog_init(&log_ops);
 ```
 
 ### 3. KV 数据存取
@@ -92,32 +116,37 @@ uint32_t vol = 50;
 nkv_set("volume", &vol, sizeof(vol));
 
 uint32_t read_vol;
-nkv_get("volume", &read_vol, sizeof(read_vol));
+nkv_get("volume", &read_vol, sizeof(read_vol), NULL);
 ```
 
 ### 4. 日志写入与读取
 
 ```c
 // 写入日志
-nlog_write(NLOG_LEVEL_INFO, timestamp, (uint8_t*)"System started", 14);
+nlog_write(NLOG_LEVEL_INFO, timestamp, (const uint8_t*)"System started", 14);
 
 // 遍历日志
 nlog_iter_t iter;
-nlog_iter_init(&iter);
-nlog_entry_t entry;
+nlog_entry_info_t info;
 uint8_t buf[200];
-while (nlog_iter_next(&iter, &entry, buf, sizeof(buf)) == NKV_OK) {
-    // 处理日志条目: entry.level, entry.timestamp, buf[0..entry.data_len-1]
+
+nlog_iter_init(&iter);
+while (nlog_iter_next(&iter, &info)) {
+    if (nlog_iter_read(&info, buf, sizeof(buf)) == NKV_OK) {
+        // 处理日志条目: info.level, info.timestamp, buf[0..info.data_len-1]
+    }
 }
 ```
 
 ## 配置说明
 
-编辑 `NanoKV_cfg.h` 以优化功能：
+编辑 `include/NanoKV_cfg.h` 以优化功能：
 
 - `NKV_CACHE_ENABLE`：是否启用缓存。
 - `NKV_INCREMENTAL_GC`：是否启用增量 GC。
-- `NKV_GC_THRESHOLD_PERCENT`：GC 触发的使用率阈值。
+- 当前实现会在没有空闲扇区时启动增量 GC。
+
+更新会先提交新记录，再清理旧记录。清理或后续 GC 发生 Flash 错误时，写入接口可能返回 `NKV_ERR_FLASH`，但新值已经生效。请在设备恢复后读回确认。遍历按键核对最新记录，跳过旧版本和已删除的键。
 
 ## 开源协议
 

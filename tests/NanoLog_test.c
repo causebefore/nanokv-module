@@ -77,6 +77,7 @@ static uint32_t g_test_pass           = 0;
 static uint32_t g_test_fail           = 0;
 static uint32_t g_flash_write_count   = 0;
 static uint32_t g_flash_erase_count   = 0;
+static int32_t  g_flash_read_fail_at  = -1;
 static int32_t  g_flash_write_fail_at = -1;
 static int32_t  g_flash_erase_fail_at = -1;
 
@@ -116,12 +117,15 @@ static void flash_snapshot_restore(void)
 
 static void flash_fault_reset(void)
 {
+    g_flash_read_fail_at  = -1;
     g_flash_write_fail_at = -1;
     g_flash_erase_fail_at = -1;
 }
 
 static int mock_flash_read(uint32_t addr, uint8_t* buf, uint32_t len)
 {
+    if (g_flash_read_fail_at > 0 && --g_flash_read_fail_at == 0)
+        return -1;
     if (flash_range_check(addr, len) != 0)
         return -1;
     memcpy(buf, &g_flash[addr], len);
@@ -236,6 +240,25 @@ static uint16_t calc_crc16(const uint8_t* data, uint32_t len)
 }
 
 /* ==================== 测试函数 ==================== */
+
+/* 读扇区头或首条记录失败时，不得格式化或覆盖已写数据。 */
+static void test_scan_read_failure(void)
+{
+    setup_nlog();
+    TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, 100, "abc", 3) == NKV_OK, "persist a log before restart");
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    flash_snapshot_save();
+    const int32_t fail_at[] = {1, TEST_SECTOR_COUNT + 1};
+    for (size_t i = 0; i < sizeof(fail_at) / sizeof(fail_at[0]); i++)
+    {
+        g_flash_read_fail_at = fail_at[i];
+        TEST_ASSERT(nlog_init(&ops) == NKV_ERR_FLASH, "scan reports read failure");
+        flash_fault_reset();
+        TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "failed scan preserves Flash");
+    }
+    TEST_ASSERT(nlog_init(&ops) == NKV_OK, "scan succeeds after reads recover");
+}
 
 static void test_format_and_init(void)
 {
@@ -642,12 +665,28 @@ static void test_null_params(void)
     TEST_ASSERT(1, "iter_init with NULL should not crash");
 
     /* 测试 nlog_iter_read with NULL - 应该返回错误 */
-    nlog_entry_info_t info;
-    err = nlog_iter_read(&info, NULL, 10);
+    nlog_entry_info_t info = {0};
+    err                    = nlog_iter_read(&info, NULL, 10);
     TEST_ASSERT(err == NKV_ERR_INVALID, "iter_read with NULL buf should return NKV_ERR_INVALID");
 
     err = nlog_iter_read(NULL, big_buf, 10);
     TEST_ASSERT(err == NKV_ERR_INVALID, "iter_read with NULL info should return NKV_ERR_INVALID");
+
+    uint32_t writes_before = g_flash_write_count;
+    uint32_t erases_before = g_flash_erase_count;
+    err                    = nlog_write((nlog_level_t) 99, 1000, "bad", 3);
+    TEST_ASSERT(err == NKV_ERR_INVALID, "write with invalid level should return NKV_ERR_INVALID");
+    err = nlog_write((nlog_level_t) -1, 1000, "bad", 3);
+    TEST_ASSERT(err == NKV_ERR_INVALID, "write with negative level should return NKV_ERR_INVALID");
+
+    /* 单字节枚举在传参时已将 256 截断为 0，无法用它测试函数内的校验。 */
+    if (sizeof(nlog_level_t) > sizeof(uint8_t))
+    {
+        err = nlog_write((nlog_level_t) 256, 1000, "bad", 3);
+        TEST_ASSERT(err == NKV_ERR_INVALID, "level 256 must not be truncated to DEBUG");
+    }
+    TEST_ASSERT(g_flash_write_count == writes_before, "invalid levels must not write to Flash");
+    TEST_ASSERT(g_flash_erase_count == erases_before, "invalid levels must not erase Flash");
 
     /* 测试 nlog_get_stats with NULL - 不应该崩溃 */
     nlog_get_stats(NULL);
@@ -830,6 +869,7 @@ int main(void)
     printf("========================================\n");
 
     test_format_and_init();
+    test_scan_read_failure();
     test_write_basic();
     test_write_and_read();
     test_iterator_order();

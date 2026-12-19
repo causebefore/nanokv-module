@@ -8,35 +8,38 @@
 
 #include "NanoKV.h"
 
+#include <inttypes.h>
+
 
 /* Flash配置 - STM32F407 kv分区 */
 #define NKV_FLASH_BASE   0x08080000   /* Flash起始地址 */
 #define NKV_SECTOR_SIZE  (128 * 1024) /* 扇区大小(128KB) */
-#define NKV_SECTOR_COUNT 4            /* 扇区数量 */
+#define NKV_SECTOR_COUNT 2            /* 其余两个扇区留给 README 示例中的 NanoLog */
 #define NKV_FLASH_SIZE   (NKV_SECTOR_SIZE * NKV_SECTOR_COUNT)
 
 /* Flash读取 */
 static int flash_read_impl(uint32_t addr, uint8_t* buf, uint32_t len)
 {
-    uint32_t offset = addr - NKV_FLASH_BASE;
-
-    return 0;  // 需根据具体 Flash 接口实现
+    (void) addr;
+    (void) buf;
+    (void) len;
+    return -1; /* TODO: 接入目标 MCU 的 Flash 读取接口 */
 }
 
 /* Flash写入 */
 static int flash_write_impl(uint32_t addr, const uint8_t* buf, uint32_t len)
 {
-    uint32_t offset = addr - NKV_FLASH_BASE;
-
-    return 0;  // 需根据具体 Flash 接口实现
+    (void) addr;
+    (void) buf;
+    (void) len;
+    return -1; /* TODO: 接入目标 MCU 的 Flash 写入接口 */
 }
 
 /* Flash擦除 */
 static int flash_erase_impl(uint32_t addr)
 {
-    uint32_t offset = addr - NKV_FLASH_BASE;
-
-    return 0;  // 需根据具体 Flash 接口实现
+    (void) addr;
+    return -1; /* TODO: 接入目标 MCU 的 Flash 擦除接口 */
 }
 
 /* Flash操作配置 */
@@ -74,7 +77,7 @@ nkv_err_t nkv_init(void)
     /* 打印状态 */
     uint32_t used, total;
     nkv_get_usage(&used, &total);
-    NKV_LOG_I("NanoKV OK! Size: %uKB, Usage: %u/%u (%.1f%%)",
+    NKV_LOG_I("NanoKV OK! Size: %dKB, Usage: %" PRIu32 "/%" PRIu32 " (%.1f%%)",
               NKV_FLASH_SIZE / 1024,
               used,
               total,

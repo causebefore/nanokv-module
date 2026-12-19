@@ -20,7 +20,7 @@
 static nlog_instance_t g_nlog = {0};
 
 #define NLOG_SECTOR_ADDR(idx) (g_nlog.flash.base + (idx) * g_nlog.flash.sector_size)
-#define NLOG_ALIGN(x)         (((x) + (g_nlog.flash.align - 1)) & ~(g_nlog.flash.align - 1))
+#define NLOG_ALIGN(x)         (((x) + (g_nlog.flash.align - 1U)) & ~(g_nlog.flash.align - 1U))
 #define NLOG_ALIGNED_HDR_SIZE NLOG_ALIGN(NLOG_SECTOR_HDR_SIZE)
 #define NLOG_ENTRY_SIZE(dlen) NLOG_ALIGN(NLOG_HEADER_SIZE + (dlen) + NLOG_CRC_SIZE)
 #define NLOG_ENTRY_VALID(e)   ((e).data_len <= NLOG_MAX_DATA_LEN)
@@ -90,8 +90,7 @@ static nkv_err_t nlog_update_state(uint32_t addr, uint16_t state)
         return NKV_ERR_FLASH;
 
     /* 只更新state字段 */
-    uint16_t* s = (uint16_t*) buf;
-    *s          = state;
+    memcpy(buf, &state, sizeof(state));
 
     return (g_nlog.flash.write(addr, buf, g_nlog.flash.align) == 0) ? NKV_OK : NKV_ERR_FLASH;
 }
@@ -122,7 +121,7 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
     {
         nlog_sector_hdr_t hdr;
         if (nlog_read_sector_hdr(i, &hdr) != 0)
-            continue;
+            return NKV_ERR_FLASH;
         if (hdr.magic == NLOG_MAGIC)
         {
             /* 序号回绕处理：使用带符号差值比较 */
@@ -152,7 +151,7 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
     {
         nlog_entry_hdr_t entry;
         if (g_nlog.flash.read(sector + offset, (uint8_t*) &entry, sizeof(nlog_entry_hdr_t)) != 0)
-            break;
+            return NKV_ERR_FLASH;
 
         if (entry.state == NLOG_STATE_ERASED)
         {
@@ -187,7 +186,7 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
             continue;
         nlog_sector_hdr_t hdr;
         if (nlog_read_sector_hdr(i, &hdr) != 0)
-            continue;
+            return NKV_ERR_FLASH;
         if (hdr.magic != NLOG_MAGIC)
             continue;
 
@@ -197,7 +196,7 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
         {
             nlog_entry_hdr_t entry;
             if (g_nlog.flash.read(NLOG_SECTOR_ADDR(i) + s_offset, (uint8_t*) &entry, sizeof(nlog_entry_hdr_t)) != 0)
-                break;
+                return NKV_ERR_FLASH;
             if (entry.state == NLOG_STATE_ERASED)
                 break;
 
@@ -280,6 +279,8 @@ nkv_err_t nlog_write(nlog_level_t level, uint32_t timestamp, const void* data, u
     /* 1. 参数验证 */
     if (!g_nlog.initialized)
         return NKV_ERR_INVALID;
+    if ((uintmax_t) level > NLOG_LEVEL_ERROR)
+        return NKV_ERR_INVALID;
     if (len > 0 && !data)
         return NKV_ERR_INVALID;
     if (len > NLOG_MAX_DATA_LEN)
@@ -322,15 +323,16 @@ nkv_err_t nlog_write(nlog_level_t level, uint32_t timestamp, const void* data, u
     }
 
     /* 4. 构建条目 */
-    static uint8_t    buf[NLOG_HEADER_SIZE + NLOG_MAX_DATA_LEN + NLOG_CRC_SIZE + 32];
-    nlog_entry_hdr_t* entry = (nlog_entry_hdr_t*) buf;
+    static uint8_t   buf[NLOG_HEADER_SIZE + NLOG_MAX_DATA_LEN + NLOG_CRC_SIZE + 32];
+    nlog_entry_hdr_t entry;
 
     memset(buf, 0xFF, entry_size);
-    entry->state     = NLOG_STATE_WRITING;
-    entry->seq       = g_nlog.next_seq;
-    entry->timestamp = timestamp;
-    entry->level     = (uint8_t) level;
-    entry->data_len  = len;
+    entry.state     = NLOG_STATE_WRITING;
+    entry.seq       = g_nlog.next_seq;
+    entry.timestamp = timestamp;
+    entry.level     = (uint8_t) level;
+    entry.data_len  = len;
+    memcpy(buf, &entry, sizeof(entry));
 
     /* 复制数据 */
     if (len > 0 && data)

@@ -9,15 +9,21 @@ MCU platforms (STM32, etc.) with RAM-simulation test harnesses for desktop.
 ## Project Structure
 
 ```
-NanoKV.h          # Public API: KV, cache, GC, default-value, iterator
-NanoKV.c          # KV implementation (~1100 lines, single-file)
-NanoKV_cfg.h      # Compile-time configuration (key/value sizes, cache, GC)
-NanoKV_port.h     # Platform abstraction interface (nkv_init, nkv_task)
-NanoKV_port.c     # Platform-specific Flash read/write/erase (stub for STM32F407)
-NanoKV_test.c     # KV test suite (27 tests) with in-memory Flash simulation
-NanoLog.h         # Log module API: write, iterate, stats, format
-NanoLog.c         # Log implementation (~520 lines, single-file)
-NanoLog_test.c    # Log test suite (14 tests) with in-memory Flash simulation
+include/
+  NanoKV.h        # Public API: KV, cache, GC, default-value, iterator
+  NanoKV_cfg.h    # Compile-time configuration (key/value sizes, cache, GC)
+  NanoKV_port.h   # Platform abstraction interface (nkv_init, nkv_task)
+  NanoLog.h       # Log module API: write, iterate, stats, format
+src/
+  NanoKV.c        # KV implementation
+  NanoLog.c       # Log implementation
+port/
+  NanoKV_port.c   # Platform-specific Flash read/write/erase (stub for STM32F407)
+tests/
+  NanoKV_test.c   # KV test suite with in-memory Flash simulation
+  NanoLog_test.c  # Log test suite with in-memory Flash simulation
+  unity/          # Unity-based KV test sample and config
+build/            # Local executables, PDB/ILK files, and analyzer output
 .clang-format     # Authoritative code formatter config (clang-format 21)
 ```
 
@@ -26,25 +32,28 @@ NanoLog_test.c    # Log test suite (14 tests) with in-memory Flash simulation
 Toolchain: Clang (LLVM) on Windows. No build system (Makefile/CMake) — single-file compilation.
 
 ```bash
+# Create local build directory
+New-Item -ItemType Directory -Force build | Out-Null
+
 # Build NanoKV test executable (from project root)
-clang -g NanoKV_test.c NanoKV.c NanoKV_port.c -o NanoKV_test.exe
+clang -g -I include tests/NanoKV_test.c src/NanoKV.c port/NanoKV_port.c -o build/NanoKV_test.exe
 
 # Build NanoLog test executable
-clang -g NanoLog_test.c NanoLog.c -o NanoLog_test.exe
+clang -g -I include tests/NanoLog_test.c src/NanoLog.c -o build/NanoLog_test.exe
 
 # Run all tests
-./NanoKV_test.exe
-./NanoLog_test.exe
+./build/NanoKV_test.exe
+./build/NanoLog_test.exe
 
 # Format all source files
-clang-format -i NanoKV.c NanoKV.h NanoKV_cfg.h NanoKV_port.c NanoKV_port.h NanoKV_test.c
-clang-format -i NanoLog.c NanoLog.h NanoLog_test.c
+clang-format -i src/NanoKV.c include/NanoKV.h include/NanoKV_cfg.h port/NanoKV_port.c include/NanoKV_port.h tests/NanoKV_test.c
+clang-format -i src/NanoLog.c include/NanoLog.h tests/NanoLog_test.c
 ```
 
 There is no test framework — tests use a custom `TEST_ASSERT` macro that prints `[PASS]`/`[FAIL]`
 and tracks `g_test_pass`/`g_test_fail` counters. Exit code is 0 on all pass, -1 on any failure.
 
-Single test functions are `static void test_*()` in `NanoKV_test.c` / `NanoLog_test.c` — to run one test, comment
+Single test functions are `static void test_*()` in `tests/NanoKV_test.c` / `tests/NanoLog_test.c` — to run one test, comment
 out the others in `main()` or add conditional compilation. There is no test runner CLI filter.
 
 ## Code Style Guidelines
@@ -194,7 +203,7 @@ with `mock_flash_read/write/erase` implementations.
 ### Architecture Awareness
 
 - **Single global instance**: `static nkv_instance_t g_nkv` — not reentrant
-- **Port layer pattern**: `NanoKV_port.c` implements `nkv_init()` which calls `nkv_internal_init()` + `nkv_scan()`
-- **State machine**: `ERASED -> WRITING -> VALID -> PRE_DEL -> DELETED` (bits cleared, never set)
+- **Port layer pattern**: `port/NanoKV_port.c` implements `nkv_init()` which calls `nkv_internal_init()` + `nkv_scan()`
+- **State machine**: `ERASED -> WRITING -> VALID -> DELETED` (bits cleared, never set). Reads also accept legacy `PRE_DEL` records.
 - **Append-only**: Updates write new entry then invalidate old — no in-place modification
 - **GC**: Full compaction or incremental (configurable). Migrates VALID entries only.

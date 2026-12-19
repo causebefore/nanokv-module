@@ -77,6 +77,7 @@ static uint32_t g_test_pass           = 0;
 static uint32_t g_test_fail           = 0;
 static uint32_t g_flash_write_count   = 0;
 static uint32_t g_flash_erase_count   = 0;
+static int32_t  g_flash_read_fail_at  = -1;
 static int32_t  g_flash_write_fail_at = -1;
 static int32_t  g_flash_erase_fail_at = -1;
 
@@ -139,12 +140,15 @@ static void flash_snapshot_restore(void)
 
 static void flash_fault_reset(void)
 {
+    g_flash_read_fail_at  = -1;
     g_flash_write_fail_at = -1;
     g_flash_erase_fail_at = -1;
 }
 
 static int mock_flash_read(uint32_t addr, uint8_t* buf, uint32_t len)
 {
+    if (g_flash_read_fail_at > 0 && --g_flash_read_fail_at == 0)
+        return -1;
     if (flash_range_check(addr, len) != 0)
         return -1;
     memcpy(buf, &g_flash[addr], len);
@@ -995,6 +999,137 @@ static void test_powerfail_kv_set(void)
     print_usage();
 }
 
+typedef struct
+{
+    uint32_t value;
+    uint8_t  updates;
+    uint8_t  deletes;
+} cleanup_foreach_t;
+
+static uint8_t cleanup_foreach_cb(const char* key, const void* value, uint8_t len, void* ctx)
+{
+    cleanup_foreach_t* result = ctx;
+    if (strcmp(key, "upd_pf") == 0)
+    {
+        result->updates++;
+        if (len == sizeof(result->value))
+            memcpy(&result->value, value, len);
+    }
+    else if (strcmp(key, "del_pf") == 0)
+    {
+        result->deletes++;
+    }
+    return 0;
+}
+
+/* B2: 更新提交后旧条目清理失败，GC 后仍保留新值 */
+static void test_update_cleanup_failure_gc_keeps_new_value(void)
+{
+    printf("\n=== 16. 更新清理失败后 GC 保留新值测试 ===\n");
+
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    reinit_nkv();
+
+    uint32_t old_val = 1111;
+    uint32_t new_val = 2222;
+    uint32_t read_val;
+    uint8_t  len;
+
+    nkv_err_t err = nkv_set("upd_pf", &old_val, sizeof(old_val));
+    TEST_ASSERT(err == NKV_OK, "initial value write succeeds");
+
+    /* update path writes: new entry, VALID state, old-entry cleanup. Fail the cleanup write. */
+    g_flash_write_fail_at = 3;
+    err                   = nkv_set("upd_pf", &new_val, sizeof(new_val));
+    TEST_ASSERT(err == NKV_ERR_FLASH, "cleanup failure is reported");
+    flash_fault_reset();
+
+    err = nkv_get("upd_pf", &read_val, sizeof(read_val), &len);
+    TEST_ASSERT(err == NKV_OK && read_val == new_val, "new value is visible after cleanup failure");
+
+    TEST_ASSERT(nkv_set_u32("del_pf", old_val) == NKV_OK, "initial value for deletion is written");
+    g_flash_write_fail_at = 3;
+    err                   = nkv_del("del_pf");
+    TEST_ASSERT(err == NKV_ERR_FLASH, "cleanup failure after deletion is reported");
+    flash_fault_reset();
+
+    cleanup_foreach_t result = {0};
+    err                      = nkv_foreach(cleanup_foreach_cb, &result);
+    TEST_ASSERT(err == NKV_OK && result.updates == 1 && result.value == new_val, "foreach returns only the new value");
+    TEST_ASSERT(err == NKV_OK && result.deletes == 0, "foreach skips the deleted key");
+
+    /* 模拟重启，不恢复快照，保留 Flash 上真实的重复 VALID 状态。 */
+    reinit_nkv();
+    err = nkv_get("upd_pf", &read_val, sizeof(read_val), &len);
+    TEST_ASSERT(err == NKV_OK && read_val == new_val, "new value is visible after reboot");
+
+#if NKV_INCREMENTAL_GC
+    /* 重复更新同一个键，给源扇区留下可回收空间，直到完成一次 GC。 */
+    nkv_instance_t* inst = nkv_get_instance();
+    for (uint32_t i = 0; i < 1024 && !inst->gc_count; i++)
+    {
+        err = nkv_set_u32("f", i);
+        if (err != NKV_OK)
+            break;
+    }
+    TEST_ASSERT(err == NKV_OK && inst->gc_count > 0, "GC completed after cleanup failures");
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "reboot after GC succeeds");
+    err = nkv_get("upd_pf", &read_val, sizeof(read_val), &len);
+    TEST_ASSERT(err == NKV_OK && read_val == new_val, "new value survives later GC");
+    TEST_ASSERT(!nkv_exists("del_pf"), "deleted key stays absent after GC");
+#endif
+
+    print_usage();
+}
+
+/* 读扇区头或首条记录失败时，不得格式化或覆盖已写数据。 */
+static void test_scan_read_failure(void)
+{
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    reinit_nkv();
+    TEST_ASSERT(nkv_set_u32("x", 123) == NKV_OK, "persist a value before restart");
+    flash_snapshot_save();
+    const int32_t fail_at[] = {1, TEST_SECTOR_COUNT + 1};
+    for (size_t i = 0; i < sizeof(fail_at) / sizeof(fail_at[0]); i++)
+    {
+        g_flash_read_fail_at = fail_at[i];
+        TEST_ASSERT(reinit_nkv() == NKV_ERR_FLASH, "scan reports read failure");
+        flash_fault_reset();
+        TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "failed scan preserves Flash");
+    }
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "scan succeeds after reads recover");
+}
+
+static int fail_first_key_read(uint32_t addr, uint8_t* buf, uint32_t len)
+{
+    if (addr == NKV_SECTOR_HDR_SIZE + NKV_HEADER_SIZE && len == 1)
+    {
+        nkv_get_instance()->flash.read = mock_flash_read;
+        return -1;
+    }
+    return mock_flash_read(addr, buf, len);
+}
+
+/* 同步默认值时读取失败，不应把已有配置当作缺失，也不能写入新版本号。 */
+static void test_default_lookup_read_failure(void)
+{
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    reinit_nkv();
+    TEST_ASSERT(nkv_set_u32("x", 99) == NKV_OK, "save user value before syncing defaults");
+    const uint32_t      factory    = 25;
+    const nkv_default_t defaults[] = {
+        {"x", &factory, sizeof(factory)}
+    };
+    uint32_t writes                = g_flash_write_count;
+    nkv_get_instance()->flash.read = fail_first_key_read;
+    nkv_set_defaults(defaults, 1);
+    TEST_ASSERT(nkv_get_instance()->flash.read == mock_flash_read && g_flash_write_count == writes,
+                "failed lookup leaves user value and version untouched");
+    reinit_nkv();
+    uint32_t value;
+    TEST_ASSERT(nkv_get_u32("x", &value) == NKV_OK && value == 99, "default does not replace user value");
+}
+
 /* B3: GC 掉电安全测试 */
 static void test_powerfail_gc(void)
 {
@@ -1158,8 +1293,6 @@ static void test_gc_no_free_sector(void)
     memset(g_flash, 0xFF, sizeof(g_flash));
     reinit_nkv();
 
-    nkv_instance_t* inst = nkv_get_instance();
-
     /* 填满所有扇区 */
     char     key[16];
     uint8_t  val[48];
@@ -1180,19 +1313,11 @@ static void test_gc_no_free_sector(void)
     printf("  [INFO] Written %u entries to fill all sectors\n", (unsigned) write_count);
 
     /* 继续写入以触发GC（此时没有空闲扇区） */
-    uint8_t gc_triggered = 0;
     for (int i = 0; i < 100; i++)
     {
         snprintf(key, sizeof(key), "gc_trigger_%d", i);
         nkv_err_t err = nkv_set(key, val, sizeof(val));
-        if (err == NKV_OK)
-        {
-            /* 检查是否触发了GC（通过检查sector_seq变化） */
-            if (inst->sector_seq > 10)
-            {
-                gc_triggered = 1;
-            }
-        }
+        (void) err;
     }
 
     /* 验证数据完整性 */
@@ -1343,8 +1468,45 @@ static void test_gc_incremental_start(void)
 }
 #endif
 
-/* C5: GC 迁移失败测试 */
 #if NKV_INCREMENTAL_GC
+static uint8_t g_first_key_reads;
+
+static int fail_gc_lookup_read(uint32_t addr, uint8_t* buf, uint32_t len)
+{
+    /* 第一次读取源记录的键，第二次检查该记录是否为最新值。 */
+    if (addr == NKV_SECTOR_HDR_SIZE + NKV_HEADER_SIZE && len == 1 && ++g_first_key_reads == 2)
+        return -1;
+    return mock_flash_read(addr, buf, len);
+}
+
+static void test_gc_lookup_read_failure(void)
+{
+    printf("\n=== GC 查找最新记录时读取失败测试 ===\n");
+
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    reinit_nkv();
+    TEST_ASSERT(nkv_set_u32("x", 42) == NKV_OK, "write the only live key in the GC source");
+    g_first_key_reads              = 0;
+    nkv_get_instance()->flash.read = fail_gc_lookup_read;
+
+    /* 重复更新同一键，直到增量 GC 触发读取故障。 */
+    nkv_err_t err = NKV_OK;
+    for (uint32_t i = 0; i < 1024 && g_first_key_reads < 2; i++)
+    {
+        err = nkv_set_u32("f", i);
+        if (err != NKV_OK)
+            break;
+    }
+    TEST_ASSERT(g_first_key_reads == 2, "GC lookup read failure was injected");
+    TEST_ASSERT(err == NKV_ERR_FLASH, "automatic GC reports the Flash read error");
+    TEST_ASSERT(nkv_is_sector_valid(0), "failed GC lookup leaves the source sector intact");
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "reboot after GC lookup failure succeeds");
+    uint32_t value = 0;
+    TEST_ASSERT(nkv_get_u32("x", &value) == NKV_OK && value == 42, "key survives a GC lookup read failure");
+    print_usage();
+}
+
+/* C5: GC 迁移失败测试 */
 static void test_gc_migrate_failure(void)
 {
     printf("\n=== 21. GC 迁移失败测试 ===\n");
@@ -1620,6 +1782,15 @@ static void test_max_key_value_size(void)
     err = nkv_set(long_key, max_val, 4);
     TEST_ASSERT(err == NKV_ERR_INVALID, "nkv_set with key >= NKV_MAX_KEY_LEN returns NKV_ERR_INVALID");
 
+    err = nkv_set("", max_val, 4);
+    TEST_ASSERT(err == NKV_ERR_INVALID, "nkv_set with empty key returns NKV_ERR_INVALID");
+
+    char huge_key[300];
+    memset(huge_key, 'z', sizeof(huge_key) - 1);
+    huge_key[sizeof(huge_key) - 1] = '\0';
+    err                            = nkv_set(huge_key, max_val, 4);
+    TEST_ASSERT(err == NKV_ERR_INVALID, "nkv_set with key > 255 returns NKV_ERR_INVALID");
+
     print_usage();
 }
 
@@ -1749,7 +1920,7 @@ static void test_batch_ops(void)
     TEST_ASSERT(err == NKV_OK && val == 110, "batch_a updated to 110");
 
     /* 批量读取 */
-    const char*      keys[4] = {"batch_a", "batch_b", "batch_x", "batch_c"};
+    const char*      keys[] = {"batch_a", "batch_b", "batch_x", "batch_c"};
     uint8_t          buffers[4][16];
     nkv_batch_item_t out_items[4] = {
         {.key = keys[0], .value = buffers[0], .len = sizeof(buffers[0])},
@@ -1762,6 +1933,9 @@ static void test_batch_ops(void)
     err = nkv_get_multi(keys, 4, out_items, &out_count);
     TEST_ASSERT(err == NKV_OK, "nkv_get_multi returns OK");
     TEST_ASSERT(out_count == 3, "nkv_get_multi found 3 items (batch_x not found)");
+    keys[2] = "";
+    err     = nkv_get_multi(keys, 4, out_items, &out_count);
+    TEST_ASSERT(err == NKV_OK && out_count == 3, "an empty key does not hide other batch results");
 
     /* 验证读取的数据正确 */
     uint32_t read_val;
@@ -1845,7 +2019,7 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 1024);
 
     printf("========================================\n");
-    printf("   NanoKV 完整功能测试 (含27个测试)\n");
+    printf("   NanoKV 完整功能测试\n");
     printf("========================================\n");
 
     /* 初始化计时器 */
@@ -1905,6 +2079,9 @@ int main(void)
 
     /* ==================== Group B: Power-fail Safety (15-17) ==================== */
     test_powerfail_kv_set();
+    test_update_cleanup_failure_gc_keeps_new_value();
+    test_default_lookup_read_failure();
+    test_scan_read_failure();
     test_powerfail_gc();
     test_powerfail_format();
 
@@ -1915,6 +2092,7 @@ int main(void)
 #if NKV_INCREMENTAL_GC
     test_gc_incremental_start();
     test_gc_migrate_failure();
+    test_gc_lookup_read_failure();
 #endif
 
     test_gc_stress();

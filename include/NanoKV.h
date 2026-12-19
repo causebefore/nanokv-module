@@ -276,7 +276,13 @@ static inline nkv_err_t nkv_get_u8(const char* key, uint8_t* out)
 
 static inline nkv_err_t nkv_set_str(const char* key, const char* str)
 {
-    return nkv_set(key, str, (uint8_t) strlen(str));
+    size_t len;
+    if (!str)
+        return NKV_ERR_INVALID;
+    len = strlen(str);
+    if (len > NKV_MAX_VALUE_LEN)
+        return NKV_ERR_INVALID;
+    return nkv_set(key, str, (uint8_t) len);
 }
 
 static inline nkv_err_t nkv_get_str(const char* key, char* buf, uint8_t size, uint8_t* out_len)
