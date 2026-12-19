@@ -9,7 +9,7 @@
  * - 变长条目：每条日志包含序号、时间戳、级别、变长数据
  * - 掉电安全：二阶段提交(WRITING->VALID)确保原子写入
  * - CRC校验：MODBUS CRC16保障数据完整性
- * - 双向迭代：支持从最新到最旧或从最旧到最新遍历
+ * - 顺序迭代：从最旧到最新遍历
  */
 
 #include "NanoLog.h"
@@ -20,10 +20,11 @@
 static nlog_instance_t g_nlog = {0};
 
 #define NLOG_SECTOR_ADDR(idx) (g_nlog.flash.base + (idx) * g_nlog.flash.sector_size)
-#define NLOG_ALIGN(x)         (((x) + (g_nlog.flash.align - 1U)) & ~(g_nlog.flash.align - 1U))
+#define NLOG_ALIGN(x)         (((x) + (g_nlog.flash.align - 1u)) & ~(g_nlog.flash.align - 1u))
 #define NLOG_ALIGNED_HDR_SIZE NLOG_ALIGN(NLOG_SECTOR_HDR_SIZE)
 #define NLOG_ENTRY_SIZE(dlen) NLOG_ALIGN(NLOG_HEADER_SIZE + (dlen) + NLOG_CRC_SIZE)
 #define NLOG_ENTRY_VALID(e)   ((e).data_len <= NLOG_MAX_DATA_LEN)
+#define NKV_V4_SECTOR_MAGIC   0x4B56u
 
 /* ==================== CRC16计算 ==================== */
 /* 计算MODBUS CRC16校验值 */
@@ -45,33 +46,54 @@ static uint16_t calc_crc16(const uint8_t* data, uint32_t len)
  * @brief 快速探测Flash范围是否全为0xFF
  * @param addr 起始地址
  * @param size 大小
- * @return 1=全为0xFF, 0=存在非0xFF字节
+ * @param erased 1=全为0xFF, 0=存在非0xFF字节
+ * @return 读取失败返回 NKV_ERR_FLASH
  */
-static uint8_t nlog_is_erased(uint32_t addr, uint32_t size)
+static nkv_err_t nlog_check_erased(uint32_t addr, uint32_t size, uint8_t* erased)
 {
     uint32_t buf[16]; /* 每次读取64字节 */
     uint32_t len;
+    *erased = 0;
     while (size > 0)
     {
         len = (size > sizeof(buf)) ? sizeof(buf) : size;
         if (g_nlog.flash.read(addr, (uint8_t*) buf, len) != 0)
-            return 0;
+        {
+            return NKV_ERR_FLASH;
+        }
 
         uint32_t words = len / 4;
         for (uint32_t i = 0; i < words; i++)
         {
             if (buf[i] != 0xFFFFFFFF)
-                return 0;
+            {
+                return NKV_OK;
+            }
         }
         for (uint32_t i = words * 4; i < len; i++)
         {
             if (((uint8_t*) buf)[i] != 0xFF)
-                return 0;
+            {
+                return NKV_OK;
+            }
         }
         addr += len;
         size -= len;
     }
-    return 1;
+    *erased = 1;
+    return NKV_OK;
+}
+
+/* 只有确认扇区非空后才允许擦除。 */
+static nkv_err_t nlog_erase_if_needed(uint32_t addr)
+{
+    uint8_t   erased;
+    nkv_err_t err = nlog_check_erased(addr, g_nlog.flash.sector_size, &erased);
+    if (err != NKV_OK || erased)
+    {
+        return err;
+    }
+    return (g_nlog.flash.erase(addr) == 0) ? NKV_OK : NKV_ERR_FLASH;
 }
 
 /* 读取扇区头 */
@@ -95,6 +117,31 @@ static nkv_err_t nlog_update_state(uint32_t addr, uint16_t state)
     return (g_nlog.flash.write(addr, buf, g_nlog.flash.align) == 0) ? NKV_OK : NKV_ERR_FLASH;
 }
 
+/* 分区已确认全空或显式擦除后，才允许写入首个日志扇区头。 */
+static nkv_err_t nlog_start_empty(void)
+{
+    nlog_sector_hdr_t hdr     = {.magic = NLOG_MAGIC, .seq = 1};
+    uint32_t          hdr_len = NLOG_ALIGN(sizeof(nlog_sector_hdr_t));
+    uint8_t           buf[32];
+
+    memset(buf, 0xFF, sizeof(buf));
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    if (g_nlog.flash.write(NLOG_SECTOR_ADDR(0), buf, hdr_len) != 0)
+    {
+        return NKV_ERR_FLASH;
+    }
+
+    g_nlog.active_sector = 0;
+    g_nlog.sector_seq    = 1;
+    g_nlog.write_offset  = NLOG_ALIGNED_HDR_SIZE;
+    g_nlog.next_seq      = 1;
+    g_nlog.oldest_sector = 0;
+    g_nlog.initialized   = 1;
+
+    return NKV_OK;
+}
+
 /* ==================== 公共API ==================== */
 
 nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
@@ -114,6 +161,7 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
     /* 3. 扫描所有扇区 */
     uint8_t  found         = 0;
     uint8_t  active_idx    = 0;
+    uint16_t min_seq       = 0;
     uint16_t max_seq       = 0;
     uint32_t max_entry_seq = 0;
 
@@ -121,22 +169,50 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
     {
         nlog_sector_hdr_t hdr;
         if (nlog_read_sector_hdr(i, &hdr) != 0)
+        {
             return NKV_ERR_FLASH;
+        }
+        /* v4 扇区头和 v5 区头均可能与日志分区重叠。即使已找到日志头，也不能轮转擦除 KV。 */
+        uint32_t area_magic;
+        memcpy(&area_magic, &hdr, sizeof(area_magic));
+        if (hdr.magic == NKV_V4_SECTOR_MAGIC || area_magic == NKV_AREA_MAGIC)
+        {
+            return NKV_ERR_INVALID;
+        }
         if (hdr.magic == NLOG_MAGIC)
         {
             /* 序号回绕处理：使用带符号差值比较 */
+            if (!found || (int16_t) (hdr.seq - min_seq) < 0)
+            {
+                min_seq              = hdr.seq;
+                g_nlog.oldest_sector = i;
+            }
             if (!found || (int16_t) (hdr.seq - max_seq) > 0)
             {
                 max_seq    = hdr.seq;
                 active_idx = i;
-                found      = 1;
             }
+            found = 1;
         }
     }
 
-    /* 4. 如果没有找到有效扇区，格式化 */
+    /* 4. 无日志头时，只自动初始化全空分区。 */
     if (!found)
-        return nlog_format();
+    {
+        for (uint8_t i = 0; i < ops->sector_count; i++)
+        {
+            uint8_t erased;
+            if (nlog_check_erased(NLOG_SECTOR_ADDR(i), ops->sector_size, &erased) != NKV_OK)
+            {
+                return NKV_ERR_FLASH;
+            }
+            if (!erased)
+            {
+                return NKV_ERR_INVALID;
+            }
+        }
+        return nlog_start_empty();
+    }
 
     /* 5. 设置活动扇区 */
     g_nlog.active_sector = active_idx;
@@ -151,12 +227,20 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
     {
         nlog_entry_hdr_t entry;
         if (g_nlog.flash.read(sector + offset, (uint8_t*) &entry, sizeof(nlog_entry_hdr_t)) != 0)
+        {
             return NKV_ERR_FLASH;
+        }
 
         if (entry.state == NLOG_STATE_ERASED)
         {
             /* 发现0xFFFF，进一步确认后面是否全是0xFF */
-            if (nlog_is_erased(sector + offset, (sector_size - offset > 32) ? 32 : (sector_size - offset)))
+            uint8_t  erased;
+            uint32_t remaining = sector_size - offset;
+            if (nlog_check_erased(sector + offset, remaining > 32 ? 32 : remaining, &erased) != NKV_OK)
+            {
+                return NKV_ERR_FLASH;
+            }
+            if (erased)
             {
                 break;
             }
@@ -186,7 +270,9 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
             continue;
         nlog_sector_hdr_t hdr;
         if (nlog_read_sector_hdr(i, &hdr) != 0)
+        {
             return NKV_ERR_FLASH;
+        }
         if (hdr.magic != NLOG_MAGIC)
             continue;
 
@@ -196,7 +282,9 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
         {
             nlog_entry_hdr_t entry;
             if (g_nlog.flash.read(NLOG_SECTOR_ADDR(i) + s_offset, (uint8_t*) &entry, sizeof(nlog_entry_hdr_t)) != 0)
+            {
                 return NKV_ERR_FLASH;
+            }
             if (entry.state == NLOG_STATE_ERASED)
                 break;
 
@@ -215,63 +303,23 @@ nkv_err_t nlog_init(const nkv_flash_ops_t* ops)
     }
     g_nlog.next_seq = max_entry_seq + 1;
 
-    /* 8. 确定最旧扇区：从活动扇区往回走，第一个有效扇区就是 */
-    uint8_t oldest_idx = active_idx;
-    uint8_t found_old  = 0;
-    for (uint8_t i = 1; i <= ops->sector_count; i++)
-    {
-        uint8_t           idx = (active_idx + ops->sector_count - i) % ops->sector_count;
-        nlog_sector_hdr_t hdr;
-        if (nlog_read_sector_hdr(idx, &hdr) == 0 && hdr.magic == NLOG_MAGIC)
-        {
-            /* 使用带符号差值比较，找到序号最小的 */
-            if (!found_old || (int16_t) (hdr.seq - max_seq) < 0)
-            {
-                oldest_idx = idx;
-                found_old  = 1;
-            }
-        }
-    }
-    g_nlog.oldest_sector = oldest_idx;
-
-    /* 9. 标记初始化完成 */
+    /* 8. 标记初始化完成 */
     g_nlog.initialized = 1;
     return NKV_OK;
 }
 
 nkv_err_t nlog_format(void)
 {
-    /* 1. 擦除所有扇区（如果已经擦除则跳过） */
+    /* 擦除所有扇区（如果已经擦除则跳过） */
     for (uint8_t i = 0; i < g_nlog.flash.sector_count; i++)
     {
-        uint32_t addr = NLOG_SECTOR_ADDR(i);
-        if (!nlog_is_erased(addr, g_nlog.flash.sector_size))
+        if (nlog_erase_if_needed(NLOG_SECTOR_ADDR(i)) != NKV_OK)
         {
-            if (g_nlog.flash.erase(addr) != 0)
-                return NKV_ERR_FLASH;
+            return NKV_ERR_FLASH;
         }
     }
 
-    /* 2. 写入扇区0的头 */
-    nlog_sector_hdr_t hdr     = {.magic = NLOG_MAGIC, .seq = 1};
-    uint32_t          hdr_len = NLOG_ALIGN(sizeof(nlog_sector_hdr_t));
-    uint8_t           buf[32];
-
-    memset(buf, 0xFF, sizeof(buf));
-    memcpy(buf, &hdr, sizeof(hdr));
-
-    if (g_nlog.flash.write(NLOG_SECTOR_ADDR(0), buf, hdr_len) != 0)
-        return NKV_ERR_FLASH;
-
-    /* 3. 重置全局状态 */
-    g_nlog.active_sector = 0;
-    g_nlog.sector_seq    = 1;
-    g_nlog.write_offset  = NLOG_ALIGNED_HDR_SIZE;
-    g_nlog.next_seq      = 1;
-    g_nlog.oldest_sector = 0;
-    g_nlog.initialized   = 1;
-
-    return NKV_OK;
+    return nlog_start_empty();
 }
 
 nkv_err_t nlog_write(nlog_level_t level, uint32_t timestamp, const void* data, uint8_t len)
@@ -295,10 +343,9 @@ nkv_err_t nlog_write(nlog_level_t level, uint32_t timestamp, const void* data, u
         uint8_t next_idx = (g_nlog.active_sector + 1) % g_nlog.flash.sector_count;
 
         /* 擦除下一个扇区（FIFO策略，可能丢失最旧日志） */
-        if (!nlog_is_erased(NLOG_SECTOR_ADDR(next_idx), g_nlog.flash.sector_size))
+        if (nlog_erase_if_needed(NLOG_SECTOR_ADDR(next_idx)) != NKV_OK)
         {
-            if (g_nlog.flash.erase(NLOG_SECTOR_ADDR(next_idx)) != 0)
-                return NKV_ERR_FLASH;
+            return NKV_ERR_FLASH;
         }
 
         /* 写入新扇区头 */
@@ -345,15 +392,19 @@ nkv_err_t nlog_write(nlog_level_t level, uint32_t timestamp, const void* data, u
     /* 5. 写入Flash */
     uint32_t entry_addr = NLOG_SECTOR_ADDR(g_nlog.active_sector) + g_nlog.write_offset;
     if (g_nlog.flash.write(entry_addr, buf, entry_size) != 0)
+    {
         return NKV_ERR_FLASH;
+    }
 
-    /* 6. 两阶段提交：更新状态为VALID */
+    /* WRITING 已占用这段 Flash，即使 VALID 提交失败也不能在原位置重新编程。 */
+    g_nlog.write_offset += entry_size;
+
+    /* 6. 仅提交成功的日志占用序号。 */
     nkv_err_t err = nlog_update_state(entry_addr, NLOG_STATE_VALID);
     if (err != NKV_OK)
+    {
         return err;
-
-    /* 7. 更新偏移和序号 */
-    g_nlog.write_offset += entry_size;
+    }
     g_nlog.next_seq++;
 
     return NKV_OK;
@@ -383,10 +434,11 @@ uint8_t nlog_iter_next(nlog_iter_t* iter, nlog_entry_info_t* info)
             return 0;
         }
 
-        /* 读取条目头 */
-        uint32_t         addr = NLOG_SECTOR_ADDR(iter->sector_idx) + iter->sector_offset;
-        nlog_entry_hdr_t entry;
-        if (g_nlog.flash.read(addr, (uint8_t*) &entry, sizeof(nlog_entry_hdr_t)) != 0)
+        /* 扇区已满或尾部不足一个条目头时，直接按扇区结束处理，避免跨界读取。 */
+        uint32_t         addr  = NLOG_SECTOR_ADDR(iter->sector_idx) + iter->sector_offset;
+        nlog_entry_hdr_t entry = {.state = NLOG_STATE_ERASED};
+        if (iter->sector_offset + sizeof(entry) <= g_nlog.flash.sector_size &&
+            g_nlog.flash.read(addr, (uint8_t*) &entry, sizeof(entry)) != 0)
         {
             iter->finished = 1;
             return 0;

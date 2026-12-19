@@ -999,22 +999,41 @@ static void test_update_cleanup_failure_gc_keeps_new_value(void)
     print_usage();
 }
 
-/* 读区头或首条记录失败时，不得格式化或覆盖已写数据。 */
+/* 探测空片、读取区头、块头或数据失败时，不得擦写 Flash。 */
 static void test_scan_read_failure(void)
 {
     memset(g_flash, 0xFF, sizeof(g_flash));
-    TEST_ASSERT(reinit_nkv() == NKV_OK, "Initialize and scan simulated Flash");
+    uint32_t writes        = g_flash_write_count;
+    uint32_t erases        = g_flash_erase_count;
+    g_flash_read_fail_addr = TEST_FLASH_SIZE - 1;
+    TEST_ASSERT(reinit_nkv() == NKV_ERR_FLASH && g_flash_read_fail_addr == UINT32_MAX && !nkv_is_ready(),
+                "Blank check fails at the last byte and leaves storage offline");
+    TEST_ASSERT(g_flash_write_count == writes && g_flash_erase_count == erases,
+                "Failed blank check never programs or erases");
+    flash_fault_reset();
+    TEST_ASSERT(nkv_scan() == NKV_OK && nkv_is_ready(), "Retry blank check without reinitializing the driver");
     TEST_ASSERT(nkv_set_u32("x", 123) == NKV_OK, "persist a value before restart");
     flash_snapshot_save();
-    const uint32_t fail_at[] = {0, TEST_AREA_SIZE, NKV_AREA_HDR_SIZE};
+    const uint32_t fail_at[] = {0,
+                                TEST_AREA_SIZE,
+                                NKV_AREA_HDR_SIZE,
+                                nkv_get_instance()->data_offset,
+                                nkv_get_instance()->write_offset};
     for (size_t i = 0; i < sizeof(fail_at) / sizeof(fail_at[0]); i++)
     {
+        writes                 = g_flash_write_count;
+        erases                 = g_flash_erase_count;
         g_flash_read_fail_addr = fail_at[i];
-        TEST_ASSERT(reinit_nkv() == NKV_ERR_FLASH, "scan reports read failure");
+        TEST_ASSERT(reinit_nkv() == NKV_ERR_FLASH && g_flash_read_fail_addr == UINT32_MAX && !nkv_is_ready(),
+                    "Scan hits the requested read fault and leaves storage offline");
         flash_fault_reset();
+        TEST_ASSERT(g_flash_write_count == writes && g_flash_erase_count == erases,
+                    "Failed scan never programs or erases");
         TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "failed scan preserves Flash");
+        TEST_ASSERT(nkv_scan() == NKV_OK && nkv_is_ready(), "Retry scan without reinitializing the driver");
+        uint32_t value = 0;
+        TEST_ASSERT(nkv_get_u32("x", &value) == NKV_OK && value == 123, "Retry recovers the original value");
     }
-    TEST_ASSERT(reinit_nkv() == NKV_OK, "scan succeeds after reads recover");
 }
 
 /* 同步默认值时读取失败，不应把已有配置当作缺失，也不能写入新版本号。 */

@@ -1,6 +1,6 @@
 /**
  * @file NanoLog_test.c
- * @brief NanoLog 完整功能测试 - 含14个测试
+ * @brief NanoLog 功能测试
  * @note 使用内存模拟 4 个 Flash 扇区，支持 NOR Flash 1→0 写入语义
  */
 
@@ -110,11 +110,6 @@ static void flash_snapshot_save(void)
     memcpy(g_flash_snapshot, g_flash, TEST_FLASH_SIZE);
 }
 
-static void flash_snapshot_restore(void)
-{
-    memcpy(g_flash, g_flash_snapshot, TEST_FLASH_SIZE);
-}
-
 static void flash_fault_reset(void)
 {
     g_flash_read_fail_at  = -1;
@@ -124,10 +119,15 @@ static void flash_fault_reset(void)
 
 static int mock_flash_read(uint32_t addr, uint8_t* buf, uint32_t len)
 {
+    /* 不允许把下一扇区的数据拼到当前条目头中。 */
+    if (flash_range_check(addr, len) != 0 || len > TEST_SECTOR_SIZE - addr % TEST_SECTOR_SIZE)
+    {
+        return -1;
+    }
     if (g_flash_read_fail_at > 0 && --g_flash_read_fail_at == 0)
+    {
         return -1;
-    if (flash_range_check(addr, len) != 0)
-        return -1;
+    }
     memcpy(buf, &g_flash[addr], len);
     return 0;
 }
@@ -240,25 +240,6 @@ static uint16_t calc_crc16(const uint8_t* data, uint32_t len)
 }
 
 /* ==================== 测试函数 ==================== */
-
-/* 读扇区头或首条记录失败时，不得格式化或覆盖已写数据。 */
-static void test_scan_read_failure(void)
-{
-    setup_nlog();
-    TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, 100, "abc", 3) == NKV_OK, "persist a log before restart");
-    nkv_flash_ops_t ops;
-    build_flash_ops(&ops);
-    flash_snapshot_save();
-    const int32_t fail_at[] = {1, TEST_SECTOR_COUNT + 1};
-    for (size_t i = 0; i < sizeof(fail_at) / sizeof(fail_at[0]); i++)
-    {
-        g_flash_read_fail_at = fail_at[i];
-        TEST_ASSERT(nlog_init(&ops) == NKV_ERR_FLASH, "scan reports read failure");
-        flash_fault_reset();
-        TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "failed scan preserves Flash");
-    }
-    TEST_ASSERT(nlog_init(&ops) == NKV_OK, "scan succeeds after reads recover");
-}
 
 static void test_format_and_init(void)
 {
@@ -535,8 +516,7 @@ static void test_power_fail_write(void)
     err = nlog_write(NLOG_LEVEL_INFO, 1002, "failed", 6);
     TEST_ASSERT(err != NKV_OK, "write should fail with fault injection");
 
-    /* 恢复Flash状态（模拟重启） */
-    flash_snapshot_restore();
+    TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "first write failure preserves Flash");
     flash_fault_reset();
 
     /* 模拟重启：清零全局状态重新初始化 */
@@ -857,6 +837,191 @@ static void test_many_entries_stress(void)
     print_nlog_stats();
 }
 
+static void test_init_read_failure(void)
+{
+    printf("\n=== 15. 初始化读取失败保护 ===\n");
+
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    setup_nlog();
+    for (uint32_t i = 0; i < 10; i++)
+    {
+        TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, i, "test", 4) == NKV_OK, "write should succeed");
+    }
+
+    /* 逐次注入单次读故障，直到完整扫描结束也未命中故障点。 */
+    flash_snapshot_save();
+    uint32_t writes_before = g_flash_write_count;
+    uint32_t erases_before = g_flash_erase_count;
+    for (int32_t i = 1;; i++)
+    {
+        g_flash_read_fail_at = i;
+        nkv_err_t err        = nlog_init(&ops);
+        if (g_flash_read_fail_at > 0)
+        {
+            TEST_ASSERT(err == NKV_OK, "re-init should succeed when reads recover");
+            break;
+        }
+        TEST_ASSERT(err == NKV_ERR_FLASH, "init should propagate read errors");
+        TEST_ASSERT(!nlog_get_instance()->initialized, "failed scan must not enable writes");
+        TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "failed scan preserves Flash");
+    }
+    flash_fault_reset();
+    TEST_ASSERT(g_flash_write_count == writes_before, "scan must not write after read failure");
+    TEST_ASSERT(g_flash_erase_count == erases_before, "scan must not erase after read failure");
+    nlog_stats_t stats;
+    nlog_get_stats(&stats);
+    TEST_ASSERT(stats.entry_count == 10, "all entries should survive read failures");
+
+    /* 空白分区首次初始化也要区分空白检查失败和需要擦除。 */
+    memset(g_flash, 0xFF, TEST_FLASH_SIZE);
+    g_flash_read_fail_at = TEST_SECTOR_COUNT + 1;
+    TEST_ASSERT(nlog_init(&ops) == NKV_ERR_FLASH, "blank check should propagate read errors");
+    TEST_ASSERT(g_flash_erase_count == erases_before, "failed blank check must not erase Flash");
+    TEST_ASSERT(g_flash_write_count == writes_before, "failed blank check must not write Flash");
+    flash_fault_reset();
+}
+
+static void test_iterator_sector_end(void)
+{
+    printf("\n=== 16. 迭代器跨扇区边界 ===\n");
+
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    uint8_t data[30] = {0};
+    /* 4 + 93 × 44 = 4096。缩短第 93 条，使扇区尾部分别剩余 0、4、8 字节。 */
+    for (uint8_t tail = 0; tail < NLOG_HEADER_SIZE; tail += ops.align)
+    {
+        setup_nlog();
+        for (uint32_t seq = 1; seq <= 94; seq++)
+        {
+            uint8_t len = (seq == 93) ? sizeof(data) - tail : sizeof(data);
+            TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, seq, data, len) == NKV_OK, "write should succeed");
+        }
+        for (uint8_t reboot = 0; reboot <= 1; reboot++)
+        {
+            if (reboot)
+            {
+                TEST_ASSERT(nlog_init(&ops) == NKV_OK, "re-init should succeed after rotation");
+            }
+            nlog_iter_t       iter;
+            nlog_entry_info_t info;
+            nlog_iter_init(&iter);
+            uint32_t count = 0;
+            while (nlog_iter_next(&iter, &info))
+            {
+                count++;
+                TEST_ASSERT(info.seq == count, "entry sequence should be continuous");
+            }
+            TEST_ASSERT(count == 94, "iterator should reach entry 94 in the next sector");
+        }
+    }
+}
+
+static void check_rejected_partition(const nkv_flash_ops_t* ops)
+{
+    uint32_t writes_before = g_flash_write_count;
+    uint32_t erases_before = g_flash_erase_count;
+    flash_snapshot_save();
+    TEST_ASSERT(nlog_init(ops) == NKV_ERR_INVALID, "init must reject a foreign partition");
+    TEST_ASSERT(!nlog_get_instance()->initialized, "foreign partition must not enable writes");
+    TEST_ASSERT(g_flash_write_count == writes_before, "init must not write foreign data");
+    TEST_ASSERT(g_flash_erase_count == erases_before, "init must not erase foreign data");
+    TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, TEST_FLASH_SIZE) == 0, "foreign data must be unchanged");
+}
+
+static void test_foreign_partition(void)
+{
+    printf("\n=== 17. 保护 v4、v5 KV 分区和未知数据 ===\n");
+
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    memset(g_flash, 0xFF, TEST_FLASH_SIZE);
+    g_flash[TEST_FLASH_SIZE - 1] = 0;
+    check_rejected_partition(&ops);
+
+    /* 仅有 KV 头和混有日志头的情况都要覆盖，避免仅靠非空分区检查通过测试。 */
+    const uint16_t          v4[]      = {0x4B56u, 1u};
+    const uint32_t          v5        = NKV_AREA_MAGIC;
+    const nlog_sector_hdr_t log_hdr   = {.magic = NLOG_MAGIC, .seq = 1};
+    const void*             headers[] = {v4, &v5};
+    for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); i++)
+    {
+        memset(g_flash, 0xFF, TEST_FLASH_SIZE);
+        memcpy(&g_flash[TEST_FLASH_SIZE - TEST_SECTOR_SIZE], headers[i], sizeof(v5));
+        check_rejected_partition(&ops);
+        memcpy(g_flash, &log_hdr, sizeof(log_hdr));
+        check_rejected_partition(&ops);
+    }
+
+    TEST_ASSERT(nlog_format() == NKV_OK, "explicit format should replace foreign data");
+    TEST_ASSERT(nlog_init(&ops) == NKV_OK, "formatted partition should initialize");
+    TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, 0, "test", 4) == NKV_OK, "formatted partition should accept logs");
+}
+
+static void test_max_sector_count(void)
+{
+    printf("\n=== 18. 255 个扇区和扇区序号回绕 ===\n");
+
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    ops.sector_count = UINT8_MAX;
+    ops.sector_size  = 64;
+    memset(g_flash, 0xFF, TEST_FLASH_SIZE);
+    nlog_sector_hdr_t oldest = {.magic = NLOG_MAGIC, .seq = UINT16_MAX};
+    nlog_sector_hdr_t active = {.magic = NLOG_MAGIC, .seq = 0};
+    memcpy(&g_flash[(ops.sector_count - 1) * ops.sector_size], &oldest, sizeof(oldest));
+    memcpy(g_flash, &active, sizeof(active));
+
+    /* 限制空扇区的扫描次数，避免 8 位计数器回绕时测试挂起。 */
+    g_flash_read_fail_at = 4 * ops.sector_count;
+    TEST_ASSERT(nlog_init(&ops) == NKV_OK, "init should finish scanning 255 sectors");
+    flash_fault_reset();
+    TEST_ASSERT(nlog_get_instance()->active_sector == 0, "sequence 0 follows UINT16_MAX");
+    TEST_ASSERT(nlog_get_instance()->oldest_sector == 254, "last sector should be oldest");
+}
+
+static void check_committed_entries(void)
+{
+    nlog_iter_t       iter;
+    nlog_entry_info_t info       = {0};
+    const char*       expected[] = {"first", "fresh"};
+    nlog_iter_init(&iter);
+    for (uint32_t i = 0; i < 2; i++)
+    {
+        char data[5] = {0};
+        TEST_ASSERT(nlog_iter_next(&iter, &info), "committed entry should be visible");
+        TEST_ASSERT(info.seq == i + 1, "only committed entries should consume sequence numbers");
+        TEST_ASSERT(nlog_iter_read(&info, data, sizeof(data)) == NKV_OK, "entry CRC should be valid");
+        TEST_ASSERT(memcmp(data, expected[i], sizeof(data)) == 0, "entry should retain the original payload");
+    }
+    TEST_ASSERT(!nlog_iter_next(&iter, &info), "uncommitted entry should be skipped");
+    TEST_ASSERT(nlog_get_instance()->next_seq == 3, "next sequence should follow the last committed entry");
+}
+
+static void test_append_after_commit_failure(void)
+{
+    printf("\n=== 19. 提交失败后立即追加 ===\n");
+
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    for (uint8_t fail_read = 0; fail_read <= 1; fail_read++)
+    {
+        setup_nlog();
+        TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, 1, "first", 5) == NKV_OK, "first write should succeed");
+
+        /* WRITING 已完整写入，分别使提交 VALID 所需的读取和写入失败。 */
+        g_flash_read_fail_at  = fail_read ? 1 : -1;
+        g_flash_write_fail_at = fail_read ? -1 : 2;
+        TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, 2, "stale", 5) == NKV_ERR_FLASH, "commit should fail");
+        flash_fault_reset();
+        TEST_ASSERT(nlog_write(NLOG_LEVEL_INFO, 3, "fresh", 5) == NKV_OK, "append should succeed without reboot");
+        check_committed_entries();
+        TEST_ASSERT(nlog_init(&ops) == NKV_OK, "re-init should succeed after retry");
+        check_committed_entries();
+    }
+}
+
 /* ==================== main ==================== */
 
 int main(void)
@@ -865,11 +1030,10 @@ int main(void)
     timer_init();
 
     printf("========================================\n");
-    printf("  NanoLog 测试套件 - 含14个测试\n");
+    printf("  NanoLog 测试套件\n");
     printf("========================================\n");
 
     test_format_and_init();
-    test_scan_read_failure();
     test_write_basic();
     test_write_and_read();
     test_iterator_order();
@@ -883,6 +1047,11 @@ int main(void)
     test_zero_len_data();
     test_reinit_recovery();
     test_many_entries_stress();
+    test_init_read_failure();
+    test_iterator_sector_end();
+    test_foreign_partition();
+    test_max_sector_count();
+    test_append_after_commit_failure();
 
     printf("\n========================================\n");
     printf("  测试结果: %u PASS / %u FAIL\n", g_test_pass, g_test_fail);

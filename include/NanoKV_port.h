@@ -25,6 +25,21 @@
 #ifndef NKV_PORT_EXTERNAL_FLASH
     #define NKV_PORT_EXTERNAL_FLASH 0
 #endif
+#ifndef NKV_PORT_STM32F407_HAL
+    #define NKV_PORT_STM32F407_HAL 0
+#endif
+
+/* 仅示例布局自动提供配套分区，其他板型由应用显式配置 nlog_init。 */
+#if NKV_FLASH_BASE == 0x08080000u && NKV_SECTOR_SIZE == (128u * 1024u) && NKV_SECTOR_COUNT == 2u &&                    \
+    NKV_FLASH_ALIGN == 4u
+    #define NLOG_FLASH_BASE   0x080C0000u
+    #define NLOG_SECTOR_COUNT 2u
+#elif NKV_PORT_STM32F407_HAL
+    #error "The STM32F407 HAL example requires sectors 8-11 and 4-byte programming"
+#endif
+#if NKV_PORT_EXTERNAL_FLASH && NKV_PORT_STM32F407_HAL
+    #error "Select either an external Flash driver or the STM32F407 HAL driver"
+#endif
 
 #ifdef __cplusplus
 extern "C"
@@ -36,6 +51,12 @@ extern "C"
     int nkv_port_read(uint32_t addr, uint8_t* buf, uint32_t len);
     int nkv_port_write(uint32_t addr, const uint8_t* buf, uint32_t len);
     int nkv_port_erase(uint32_t addr);
+#elif !NKV_PORT_STM32F407_HAL
+/* 在初始化之前绑定驱动，KV 与日志可复用同一组回调。 */
+void nkv_port_bind(nkv_read_fn read, nkv_write_fn write, nkv_erase_fn erase);
+#endif
+#if defined(NLOG_FLASH_BASE)
+    nkv_flash_ops_t nkv_port_log_ops(void);
 #endif
 
     /* 初始化函数 */

@@ -23,10 +23,11 @@
 #endif
 
 /* ==================== 常量定义 ==================== */
-#define NKV_HEADER_SIZE         8u  /* 块元数据，后接独立的提交和失效单元 */
-#define NKV_CRC_SIZE            2   /* CRC校验大小 */
-#define NKV_MAX_TRACKED_SECTORS 16  /* 最大跟踪扇区数（磨损均衡统计） */
-#define NKV_AREA_HDR_SIZE       32u /* v5 区头最小长度，32 字节编程粒度时占 64 字节 */
+#define NKV_HEADER_SIZE         8u          /* 块元数据，后接独立的提交和失效单元 */
+#define NKV_CRC_SIZE            2           /* CRC校验大小 */
+#define NKV_MAX_TRACKED_SECTORS 16          /* 最大跟踪扇区数（磨损均衡统计） */
+#define NKV_AREA_MAGIC          0x35564B4Eu /* NKV5，供共享介质的分区检查使用 */
+#define NKV_AREA_HDR_SIZE       32u         /* v5 区头最小长度，32 字节编程粒度时占 64 字节 */
 
 /* ==================== 错误码 ==================== */
 typedef enum
@@ -214,9 +215,10 @@ typedef struct
 
 /* 初始化相关（由port层调用） */
 nkv_err_t nkv_internal_init(const nkv_flash_ops_t* ops); /* 内部初始化 */
-nkv_err_t nkv_scan(void);                                /* 扫描并恢复状态 */
-uint8_t   nkv_is_ready(void);                            /* 已挂载，允许读操作 */
-nkv_err_t nkv_format(void);                              /* 格式化存储区 */
+/* 仅自动初始化空白分区。无有效区头的非空分区返回 NKV_ERR_INVALID，读失败返回 NKV_ERR_FLASH。 */
+nkv_err_t nkv_scan(void);
+uint8_t   nkv_is_ready(void); /* 已挂载，允许读操作 */
+nkv_err_t nkv_format(void);   /* 格式化存储区 */
 
 /* 遍历回调：返回 0 继续，非 0 停止 */
 typedef uint8_t (*nkv_foreach_fn)(const char* key, const void* value, uint8_t val_len, void* ctx);

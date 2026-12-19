@@ -8,7 +8,7 @@
 #define __NANOKV_CFG_H
 
 /* 键值长度配置 */
-#define NKV_MAX_KEY_LEN   16  /* 最大键名长度(字节)，建议8-16 */
+#define NKV_MAX_KEY_LEN   16  /* 键名缓冲区字节数，含末尾空字符 */
 #define NKV_MAX_VALUE_LEN 255 /* 最大值长度(字节)，受限于uint8_t */
 
 /* 版本自动更新配置 */
@@ -67,7 +67,7 @@
     #define NKV_NS_ENABLE 1
 #endif
 #define NKV_NS_SEPARATOR    ':' /* 命名空间分隔符 */
-#define NKV_NS_MAX_LEN      8   /* 命名空间最大长度 */
+#define NKV_NS_MAX_LEN      8   /* 命名空间缓冲区字节数，含末尾空字符 */
 #define NKV_NS_DELETE_BATCH 4   /* 分批删除时暂存的键名数 */
 
 /* 打印调试配置 */

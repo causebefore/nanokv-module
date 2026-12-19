@@ -58,6 +58,8 @@ run_kv default
 run_kv full "${full[@]}"
 run_kv cache -DNKV_CACHE_ENABLE=1
 run_suite log tests/NanoLog_test.c src/NanoLog.c
+run_suite partitions -I"$unity" -Itests/unity -DUNITY_INCLUDE_CONFIG_H tests/unity/test_partitions.c \
+    "$unity/unity.c" src/NanoKV.c src/NanoLog.c port/NanoKV_port.c
 
 # 走实际 nkv_init / nkv_init_async 入口。只有驱动回调使用 RAM 模拟。
 run_port() {

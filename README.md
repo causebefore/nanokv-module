@@ -1,6 +1,6 @@
 # NanoKV & NanoLog 1.0
 
-本次发布标签为 `v1.0`。NanoKV 使用 v5 介质格式，保留此前 v5 的分区和记录布局。
+已发布的 `v1.0` 使用 v5 介质格式。当前分支合入了 NanoLog 恢复修复、STM32F407 移植和分区测试，沿用相同的 NanoKV 分区和记录布局。
 
 NanoKV 是一个专为嵌入式系统设计的超轻量级、高性能键值（Key-Value）存储库。
 NanoLog 是配套的环形缓冲区追加日志模块，适用于 MCU Flash 上的日志记录。
@@ -29,7 +29,7 @@ NanoLog 是配套的环形缓冲区追加日志模块，适用于 MCU Flash 上�
 ## 项目结构
 
 - `include/`：公共头文件与配置文件。
-  - `NanoKV.h` / `NanoKV_cfg.h` / `NanoKV_port.h`
+  - `NanoKV.h` / `NanoKV_cfg.h` / `NanoKV_port.h` / `NanoKV_stm32f407.h`
   - `NanoLog.h`
 - `src/`：核心实现。
   - `NanoKV.c`
@@ -53,10 +53,10 @@ SANITIZE=1 bash tests/run_tests.sh
 
 脚本使用 C11 及 `-Wall -Wextra -Werror`，编译或执行失败会立即停止并返回非零状态。每个测试的输出写入 `build/tests/*.log`，下一轮会更新日志。`SANITIZE=1` 需要编译器支持 AddressSanitizer 和 UndefinedBehaviorSanitizer。
 
-- 默认、异步与紧急写入加回调和写后校验、LFU 三种配置分别运行基础、Unity、存储故障、挂载、任务五套测试。单独运行 NanoLog。
+- 默认、异步与紧急写入加回调和写后校验、LFU 三种配置分别运行基础、Unity、存储故障、挂载、任务五套测试。另运行 NanoLog 和 KV/日志共用 Flash 的分区隔离测试。
 - 存储故障测试覆盖 2 到 16 的所有偶数扇区数，按每次编程和擦除操作逐个中断，重启后核对活动区、最新值、删除记录和后续写入。
 - 平台测试链接 `port/NanoKV_port.c`，通过 `nkv_init()` 和 `nkv_init_async()` 进入。八组布局覆盖 1～128 KiB 扇区、2～32 B 对齐及不同基地址，核对 A/B 往返、跨扇区编程、每个扇区擦到一半时的恢复及重试。所有地址都映射到测试 RAM。
-- 共 24 个可执行程序。基础、挂载、任务按断言计数，Unity 和存储故障按用例计数，平台按布局单独报告。以退出码判断结果。
+- 共 25 个可执行程序。基础、挂载、任务按断言计数，Unity 和存储故障按用例计数，平台按布局单独报告。以退出码判断结果。
 
 在 Windows PowerShell 中可以单独验证基础测试，无需 Unity。
 
@@ -67,6 +67,18 @@ if ($LASTEXITCODE -ne 0) { throw "NanoKV 编译失败" }
 ./build/NanoKV_test.exe
 if ($LASTEXITCODE -ne 0) { throw "NanoKV 测试失败" }
 ```
+
+### CMake 与 CTest
+
+可用 CMake 3.20 及以上版本进行增量构建。VS Code 的构建、测试和 CodeLLDB 调试任务使用 `build/debug`。以下命令在初始化 Unity 后执行。
+
+```sh
+cmake -S . -B build/debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DNKV_TEST_MATRIX=ON
+cmake --build build/debug
+ctest --test-dir build/debug --output-on-failure
+```
+
+默认构建基础、存储故障、挂载、任务、日志、Unity 和共享分区测试。`NKV_TEST_MATRIX=ON` 补齐 GC、LFU 和命名空间的八种开关组合，其中 `101` 由默认基础测试覆盖。`-DNKV_TEST_UNITY=OFF` 可跳过 Unity 和共享分区测试，`-DBUILD_TESTING=OFF` 仅编译库。CMake 使用当前检出的 Unity 源码。多种平台布局和可选回调的完整回归使用上面的 Bash 脚本。
 
 ## MCU 验证建议
 
@@ -84,27 +96,32 @@ if ($LASTEXITCODE -ne 0) { throw "NanoKV 测试失败" }
 
 `include/NanoKV_port.h` 默认采用 STM32F407 示例布局。NanoKV 使用 `0x08080000` 至 `0x080BFFFF` 的两个 128 KiB 扇区，NanoLog 保留 `0x080C0000` 至 `0x080FFFFF`。其他板型可在编译时指定 `NKV_FLASH_BASE`、`NKV_SECTOR_SIZE`、`NKV_SECTOR_COUNT` 和 `NKV_FLASH_ALIGN`。修改扇区数量时须同步核对地址范围、实际擦除单元和固件链接布局，不能与其他分区重叠。
 
-默认驱动桩返回错误。板级工程可设置 `NKV_PORT_EXTERNAL_FLASH=1` 并实现 `nkv_port_read`、`nkv_port_write`、`nkv_port_erase`。驱动接收绝对地址，成功返回 0，失败返回非零。每次擦除一个物理扇区，跨扇区或跨页读写由驱动负责。也可以用自定义 `nkv_flash_ops_t` 调用 `nkv_internal_init()` 和 `nkv_scan()`。
+可按工程选择以下接入方式。驱动接收绝对地址，成功返回 0，失败返回非零。每次擦除一个物理扇区，跨扇区或跨页读写由驱动负责。
+
+- 默认配置可在初始化前调用 `nkv_port_bind(read_fn, write_fn, erase_fn)`。未绑定时使用返回错误的驱动桩。
+- 板级工程可设置 `NKV_PORT_EXTERNAL_FLASH=1` 并实现 `nkv_port_read`、`nkv_port_write`、`nkv_port_erase`。
+- 对于 1 MiB STM32F407 示例布局，可编入 `port/NanoKV_stm32f407.c`，启用 STM32CubeF4 HAL 的 FLASH、FLASHEx 并定义 `STM32F407xx`、`USE_HAL_DRIVER` 和 `NKV_PORT_STM32F407_HAL=1`。此模式与外部驱动互斥，按扇区 8 至 11 和 4 B 编程配置。上板前应核对实际供电、擦除电压范围和链接脚本。
+- 其他布局也可以用自定义 `nkv_flash_ops_t` 调用 `nkv_internal_init()` 和 `nkv_scan()`，为 `nlog_init()` 单独提供互不重叠的日志分区。
+
+**原来使用四个扇区存储 KV 的设备需先迁移。** 缩小分区前应按原布局导出并核对数据。NanoLog 发现 v4 KV 扇区头或 v5 区头会拒绝挂载。读取失败或非空未知分区也不会触发自动格式化。显式调用 `nlog_format()` 会清空对应分区。
 
 ### 2. 初始化
 
 ```c
-// KV 初始化
-if (nkv_init() == NKV_OK) {
-    // 初始化成功
-}
+#include "NanoKV_port.h"
+#include "NanoLog.h"
 
-// 日志初始化
-nkv_flash_ops_t log_ops = {
-    .read         = my_log_flash_read,
-    .write        = my_log_flash_write,
-    .erase        = my_log_flash_erase,
-    .base         = 0x080C0000,
-    .sector_size  = 128 * 1024,
-    .sector_count = 2,
-    .align        = 4,
-};
-nlog_init(&log_ops);
+/* 默认 STM32F407 分区，共用一套驱动。 */
+nkv_err_t storage_init(void)
+{
+    nkv_err_t err = nkv_init();
+    if (err != NKV_OK)
+    {
+        return err;
+    }
+    nkv_flash_ops_t log_ops = nkv_port_log_ops();
+    return nlog_init(&log_ops);
+}
 ```
 
 ### 3. KV 数据存取
@@ -224,7 +241,7 @@ while (nlog_iter_next(&iter, &info)) {
 | 1.0 关闭 GC 回读和异常隔离 | 8,178 B | 1,288 B |
 | 1.0 配置 350 个用户键 | 8,282 B | 3,608 B |
 
-`text` 使用 `llvm-size` 的汇总列，包含只读常量和 ARM 展开表。当前 `port/NanoKV_port.c` 示例桩另占 415 B，启用异步与紧急写入后为 459 B，均未计入真实驱动和 C 库。应用提供的 `nkv_stats_t` 在此目标上占 76 B。每增加一个索引槽，静态 RAM 增加 8 B。
+`text` 使用 `llvm-size` 的汇总列，包含只读常量和 ARM 展开表。合并后的 `port/NanoKV_port.c` 默认另占 455 B 的 `text` 和 24 B 的 `.data`，启用异步与紧急写入后分别为 499 B 和 24 B，均未计入真实驱动和 C 库。应用提供的 `nkv_stats_t` 在此目标上占 76 B。每增加一个索引槽，静态 RAM 增加 8 B。
 
 ### 配置和任务调度
 

@@ -1,10 +1,12 @@
-.claude/settings.local.json
-/Unity/
+# Per-machine settings and generated indexes
+/.claude/settings.local.json
 /.codegraph/
 /.understand-anything/
+/.qoder/repowiki/
+/.sisyphus/
 
-# Local build and analysis outputs
-build/
+# Local build and static analysis output
+/build/
 *.exe
 *.ilk
 *.pdb

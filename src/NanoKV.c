@@ -11,7 +11,6 @@
 static nkv_instance_t g_nkv;
 
 #define NKV_VER_KEY         "__nkv_ver__"
-#define AREA_MAGIC          0x35564B4Eu /* NKV5 */
 #define SECTOR_ADDR(i)      (g_nkv.flash.base + (i) * g_nkv.flash.sector_size)
 #define ACTIVE_BASE         SECTOR_ADDR(g_nkv.active_sector)
 #define AREA_SECTORS        (g_nkv.flash.sector_count / 2u)
@@ -707,7 +706,7 @@ static nkv_err_t erase_sector(uint8_t idx)
 
 static nkv_err_t prepare_area(uint8_t idx, uint32_t seq)
 {
-    nkv_area_hdr_t hdr = {AREA_MAGIC, seq, g_nkv.area_size, g_nkv.flash.align, g_nkv.flash.sector_count, 0};
+    nkv_area_hdr_t hdr = {NKV_AREA_MAGIC, seq, g_nkv.area_size, g_nkv.flash.align, g_nkv.flash.sector_count, 0};
     hdr.crc            = calc_crc16((const uint8_t*) &hdr, offsetof(nkv_area_hdr_t, crc));
     uint32_t len       = ALIGN(sizeof(hdr));
     memset(g_buf, 0xff, len);
@@ -770,7 +769,7 @@ static nkv_err_t scan_area(void)
     }
     nkv_area_hdr_t hdr;
     memcpy(&hdr, g_buf, sizeof(hdr));
-    if (hdr.magic == AREA_MAGIC && hdr.area_size == g_nkv.area_size && hdr.align == g_nkv.flash.align &&
+    if (hdr.magic == NKV_AREA_MAGIC && hdr.area_size == g_nkv.area_size && hdr.align == g_nkv.flash.align &&
         hdr.sector_count == g_nkv.flash.sector_count && hdr.crc == calc_crc16(g_buf, offsetof(nkv_area_hdr_t, crc)) &&
         all_bytes(g_buf + AREA_HEAD - g_nkv.flash.align, g_nkv.flash.align, 0) &&
         (!g_job.found || (int32_t) (hdr.seq - g_nkv.sector_seq) > 0))

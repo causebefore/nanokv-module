@@ -1,209 +1,37 @@
-# AGENTS.md — NanoKV & NanoLog
+# NanoKV 与 NanoLog 开发约定
 
-Lightweight embedded storage modules for Flash memory. Pure C (C11), targeting
-MCU platforms (STM32, etc.) with RAM-simulation test harnesses for desktop.
+使用简体中文交流。先说结果，再说明验证范围和遗留问题。
 
-- **NanoKV** — Key-Value store with LFU cache, incremental GC, wear leveling
-- **NanoLog** — Ring-buffer append-only log with FIFO eviction, CRC16 integrity
+## 项目边界
 
-## Project Structure
+- 当前实现为 C11 的 NanoKV 1.0（v5 介质格式）和 NanoLog v1，分别使用 `nkv_*` 和 `nlog_*` 接口。项目目录名沿用 MicroKV。
+- `docs/MicroKV_v1_design.md` 是未实现的替代方案。修改现有代码时保持公开接口和 Flash 布局兼容，变更格式前说明迁移方案。
+- `include/` 放 API 和配置，`src/` 放核心实现，`port/` 放平台适配。硬件约束和首次接入步骤见 [README.md](README.md)。
+- `Unity/` 是固定版本的上游子模块，`tests/unity/` 是本项目维护的测试。不要编辑上游文件或提交本机构建产物、分析结果、自动生成的 IDE 索引。
 
-```
-include/
-  NanoKV.h        # Public API: KV, cache, GC, default-value, iterator
-  NanoKV_cfg.h    # Compile-time configuration (key/value sizes, cache, GC)
-  NanoKV_port.h   # Platform abstraction interface (nkv_init, nkv_task)
-  NanoLog.h       # Log module API: write, iterate, stats, format
-src/
-  NanoKV.c        # KV implementation
-  NanoLog.c       # Log implementation
-port/
-  NanoKV_port.c   # Platform-specific Flash read/write/erase (stub for STM32F407)
-tests/
-  NanoKV_test.c   # KV test suite with in-memory Flash simulation
-  NanoLog_test.c  # Log test suite with in-memory Flash simulation
-  unity/          # Unity-based KV test sample and config
-build/            # Local executables, PDB/ILK files, and analyzer output
-.clang-format     # Authoritative code formatter config (clang-format 21)
-```
+## 存储约束
 
-## Build & Test Commands
+- 两个模块各有一个全局实例。调用方负责串行访问。使用静态存储和有界栈缓冲区，避免堆分配。
+- 两个分区不能共享擦除扇区。Flash 回调以 0 表示成功，遵守 NOR 编程只能清位的约束。真实板卡操作需另行确认。
+- NanoKV 先写块头和数据，再写独立提交标志，最后标记旧记录失效。按完整 RAM 索引迁移，全区提交后切换。不得用旧 v4 记录状态解析 v5。
+- 只对确认全空的分区自动建区。读取失败返回 `NKV_ERR_FLASH`，不得据此格式化、覆盖已有值或擦除 GC 源扇区。
+- GC 只迁移键的最新有效记录。NanoLog 按旧到新迭代，校验内容时调用 `nlog_iter_read`。
+- 可失败的读写操作遵循 `nkv_err_t` 约定。查询、迭代、统计等接口以头文件的返回类型为准。
 
-Toolchain: Clang (LLVM) on Windows. No build system (Makefile/CMake) — single-file compilation.
+## 构建与验证
 
-```bash
-# Create local build directory
-New-Item -ItemType Directory -Force build | Out-Null
+在仓库根目录执行以下命令。首次检出需要初始化 Unity。
 
-# Build NanoKV test executable (from project root)
-clang -g -I include tests/NanoKV_test.c src/NanoKV.c port/NanoKV_port.c -o build/NanoKV_test.exe
-
-# Build NanoLog test executable
-clang -g -I include tests/NanoLog_test.c src/NanoLog.c -o build/NanoLog_test.exe
-
-# Run all tests
-./build/NanoKV_test.exe
-./build/NanoLog_test.exe
-
-# Format all source files
-clang-format -i src/NanoKV.c include/NanoKV.h include/NanoKV_cfg.h port/NanoKV_port.c include/NanoKV_port.h tests/NanoKV_test.c
-clang-format -i src/NanoLog.c include/NanoLog.h tests/NanoLog_test.c
+```sh
+git submodule update --init -- Unity
+cmake -S . -B build/check -G Ninja -DCMAKE_C_COMPILER=clang -DNKV_TEST_MATRIX=ON
+cmake --build build/check
+ctest --test-dir build/check --output-on-failure
+bash tests/run_tests.sh
 ```
 
-There is no test framework — tests use a custom `TEST_ASSERT` macro that prints `[PASS]`/`[FAIL]`
-and tracks `g_test_pass`/`g_test_fail` counters. Exit code is 0 on all pass, -1 on any failure.
-
-Single test functions are `static void test_*()` in `tests/NanoKV_test.c` / `tests/NanoLog_test.c` — to run one test, comment
-out the others in `main()` or add conditional compilation. There is no test runner CLI filter.
-
-## Code Style Guidelines
-
-### Formatter
-
-All formatting is governed by `.clang-format`. Always run `clang-format -i` before committing.
-Key settings:
-
-- **Column limit**: 120 characters
-- **Indent**: 4 spaces (no tabs)
-- **Brace style**: Allman — braces on their own line for all constructs
-- **Pointer alignment**: Left (`int* ptr`, not `int *ptr`)
-- **Line ending**: LF
-
-### Brace Style (Allman — strictly enforced)
-
-```c
-if (condition)
-{
-    // body
-}
-else
-{
-    // body
-}
-
-static void function_name(void)
-{
-    // body
-}
-```
-
-Every `if`, `for`, `while`, `switch`, function, struct, enum opens brace on a new line.
-No single-line blocks, no single-line functions, no single-line if/else.
-
-### Naming Conventions
-
-| Entity              | Convention               | Example                        |
-|---------------------|--------------------------|--------------------------------|
-| Public functions    | `nkv_` prefix, snake_case | `nkv_set`, `nkv_get`           |
-| Public types        | `nkv_` prefix, `_t` suffix | `nkv_err_t`, `nkv_entry_t`    |
-| Public macros       | `NKV_` prefix, UPPER_CASE | `NKV_MAX_KEY_LEN`, `NKV_OK`   |
-| Static functions    | snake_case, no prefix    | `find_key`, `cache_find`       |
-| Static globals      | `g_` prefix              | `g_nkv`, `g_nlog`              |
-| Struct members      | snake_case               | `key_len`, `sector_size`       |
-| Local variables     | snake_case, short        | `idx`, `addr`, `klen`, `buf`   |
-| Internal macros     | `SECTOR_ADDR()`, `ALIGN()` | Uppercase, no prefix          |
-| Config macros       | `NKV_` prefix            | `NKV_CACHE_ENABLE`             |
-
-### Include Order
-
-Enforced by `.clang-format` with `IncludeBlocks: Regroup`:
-
-1. **Module's own header** first (`NanoKV.h` in `NanoKV.c`)
-2. Project headers (double-quoted)
-3. Standard C library headers (angle-bracketed: `<stdint.h>`, `<string.h>`)
-
-Always separate groups with a blank line.
-
-### Types
-
-- Use fixed-width integers from `<stdint.h>`: `uint8_t`, `uint16_t`, `uint32_t`
-- Return `nkv_err_t` enum for all fallible operations
-- Use `uint8_t` for booleans (0/1), not `_Bool` or `bool`
-- Struct typedefs: `typedef struct { ... } nkv_xxx_t;`
-- Pack structs with `NKV_PACKED` macro for on-flash layouts
-
-### Alignment (clang-format enforced)
-
-Consecutive assignments, declarations, macros, and bit-fields are vertically aligned:
-
-```c
-static nkv_instance_t g_nkv = {0};
-static void           nkv_sync_version(void);
-static nkv_err_t      update_entry_state(uint32_t addr, uint16_t state);
-```
-
-### Error Handling
-
-- All public APIs return `nkv_err_t` (enum: `NKV_OK`, `NKV_ERR_NOT_FOUND`, etc.)
-- Check parameters at function entry, return `NKV_ERR_INVALID` early
-- Flash operation failures return `NKV_ERR_FLASH`
-- Use `NKV_ASSERT()` for invariant violations (traps in debug, no-op in release)
-- Use `NKV_LOG_I()`/`NKV_LOG_E()` for informational/error logging (configurable via `NKV_cfg.h`)
-- Never use `assert.h` directly — use the project's `NKV_ASSERT` macro
-
-### Conditional Compilation
-
-Feature gates via `NKV_cfg.h`:
-
-```c
-#if NKV_CACHE_ENABLE
-    // LFU cache code
-#endif
-
-#if NKV_INCREMENTAL_GC
-    // Incremental GC code
-#endif
-```
-
-Always guard feature-specific code, structs, and API declarations with these macros.
-
-### Comments
-
-- Section separators: `/* ==================== Section Name ==================== */`
-- Chinese comments are the norm (this is a Chinese-authored project)
-- Doxygen-style `@file`, `@brief`, `@details` in file headers
-- Inline comments explain "why", not "what"
-
-### Function Signatures
-
-- `static` for all internal functions
-- `void` in empty parameter lists: `nkv_format(void)`, not `nkv_format()`
-- Output parameters as last args: `nkv_get(key, buf, size, out_len)`
-- Callback typedefs: `typedef int (*nkv_read_fn)(uint32_t addr, uint8_t* buf, uint32_t len);`
-
-### Memory & Safety
-
-- No dynamic allocation (`malloc`/`free`) — everything is statically allocated
-- `static` buffers for internal scratch space (e.g., `static uint8_t buf[MAX_ENTRY_SIZE]`)
-- CRC16 (MODBUS) for data integrity verification
-- Two-phase commit (WRITING -> VALID) for power-fail safety
-- Flash base address is 0 in tests, real address (e.g., `0x08080000`) in production port
-
-### Test Patterns
-
-Test functions follow this structure:
-
-```c
-static void test_feature_name(void)
-{
-    printf("\n=== N. Test Description ===\n");
-
-    // Setup
-    // Action
-    // Assert with TEST_ASSERT(condition, "description");
-
-    print_usage();  // Print storage usage at end
-}
-```
-
-Register new tests in `main()` by adding a call. Use `#if NKV_FEATURE` guards for
-feature-dependent tests. The test harness uses `g_flash[TEST_FLASH_SIZE]` as simulated Flash
-with `mock_flash_read/write/erase` implementations.
-
-### Architecture Awareness
-
-- **Single global instance**: `static nkv_instance_t g_nkv` — not reentrant
-- **Port layer pattern**: `port/NanoKV_port.c` implements `nkv_init()` which calls `nkv_internal_init()` + `nkv_scan()`
-- **State machine**: `ERASED -> WRITING -> VALID -> DELETED` (bits cleared, never set). Reads also accept legacy `PRE_DEL` records.
-- **Append-only**: Updates write new entry then invalidate old — no in-place modification
-- **GC**: Full compaction or incremental (configurable). Migrates VALID entries only.
+- `nkv_task()` 位于核心文件，平台层负责驱动接入。保持 `nkv_`、`nlog_` 公共命名、`NKV_` 配置开关和现有对齐约定。
+- `tests/NanoKV_test.c` 和 `tests/NanoLog_test.c` 使用自带断言。Unity 单元测试与共享分区测试在 `tests/unity/`。新增用例要注册到对应的 `main(void)`。
+- 涉及写入、扫描或 GC 时，用 RAM 模拟层复现具体失败，验证操作返回值及重启后的实际内容。不要把断言次数当成测试函数数量。
+- 代码风格以 `.clang-format` 为准，使用 Allman 大括号、4 空格缩进和 LF。提交前对改动的 C 文件和头文件运行 `clang-format -i`，再检查 `git diff --check`。
+- 提交或推送按用户授权执行。保留其他工作树和已有暂存内容。

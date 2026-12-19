@@ -235,7 +235,7 @@ void test_NanoKV_Scan_AfterFormat(void)
     TEST_ASSERT_EQUAL_UINT8(1, inst->initialized);
 }
 
-/* 正常路径：空白 Flash 自动格式化 */
+/* 空片只需建区，不应额外擦除。 */
 void test_NanoKV_Scan_BlankFlash(void)
 {
     memset(g_flash, 0xFF, TEST_FLASH_SIZE);
@@ -243,6 +243,7 @@ void test_NanoKV_Scan_BlankFlash(void)
     build_flash_ops(&ops);
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_internal_init(&ops));
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_scan());
+    TEST_ASSERT_EQUAL_UINT32(0, g_flash_erase_count);
 }
 
 /* 掉电恢复：写入数据后重装载 */
@@ -412,6 +413,21 @@ void test_NanoKV_Set_Uint8LengthLimit(void)
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("max", buf, sizeof(buf), &len));
     TEST_ASSERT_EQUAL_UINT8(UINT8_MAX, len);
 #endif
+}
+
+/* 256 字节的长度窄化为 uint8_t 会变成 0，不能误删原值。 */
+void test_NanoKV_Set_StringLengthOverflow(void)
+{
+    char value[UINT8_MAX + 2];
+    memset(value, 'x', sizeof(value) - 1);
+    value[sizeof(value) - 1] = '\0';
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set_u32("limit", 42));
+    uint32_t writes = g_flash_write_count;
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_set_str("limit", value));
+    TEST_ASSERT_EQUAL_UINT32(writes, g_flash_write_count);
+    uint32_t saved = 0;
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get_u32("limit", &saved));
+    TEST_ASSERT_EQUAL_UINT32(42, saved);
 }
 
 /* 错误码：未初始化时调用 */
@@ -1261,6 +1277,7 @@ int main(void)
     RUN_TEST(test_NanoKV_Set_NullKey);
     RUN_TEST(test_NanoKV_Set_NullValueWithNonZeroLen);
     RUN_TEST(test_NanoKV_Set_Uint8LengthLimit);
+    RUN_TEST(test_NanoKV_Set_StringLengthOverflow);
     RUN_TEST(test_NanoKV_Set_BeforeInit);
 
     /* --- nkv_get --- */

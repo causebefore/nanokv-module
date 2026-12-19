@@ -6,14 +6,16 @@
 
 #include "NanoKV_port.h"
 
-#include "NanoKV.h"
+#if NKV_PORT_STM32F407_HAL
+    #include "NanoKV_stm32f407.h"
+#endif
 
 #include <inttypes.h>
 
 
 #define NKV_FLASH_SIZE (NKV_SECTOR_SIZE * NKV_SECTOR_COUNT)
 
-#if !NKV_PORT_EXTERNAL_FLASH
+#if !NKV_PORT_EXTERNAL_FLASH && !NKV_PORT_STM32F407_HAL
 /* Flash读取 */
 static int nkv_port_read(uint32_t addr, uint8_t* buf, uint32_t len)
 {
@@ -40,14 +42,48 @@ static int nkv_port_erase(uint32_t addr)
 }
 #endif
 
-/* Flash操作配置 */
-static const nkv_flash_ops_t g_flash_ops = {.read         = nkv_port_read,
-                                            .write        = nkv_port_write,
-                                            .erase        = nkv_port_erase,
-                                            .base         = NKV_FLASH_BASE,
-                                            .sector_size  = NKV_SECTOR_SIZE,
-                                            .sector_count = NKV_SECTOR_COUNT,
-                                            .align        = NKV_FLASH_ALIGN};
+/* 静态驱动配置留在只读区，仅运行时绑定模式需要可写的回调表。 */
+#if NKV_PORT_EXTERNAL_FLASH || NKV_PORT_STM32F407_HAL
+static const nkv_flash_ops_t g_flash_ops = {
+#else
+static nkv_flash_ops_t g_flash_ops = {
+#endif
+#if NKV_PORT_STM32F407_HAL
+    .read  = nkv_stm32f407_read,
+    .write = nkv_stm32f407_write,
+    .erase = nkv_stm32f407_erase,
+#else
+    .read  = nkv_port_read,
+    .write = nkv_port_write,
+    .erase = nkv_port_erase,
+#endif
+    .base         = NKV_FLASH_BASE,
+    .sector_size  = NKV_SECTOR_SIZE,
+    .sector_count = NKV_SECTOR_COUNT,
+    .align        = NKV_FLASH_ALIGN,
+};
+
+#if !NKV_PORT_EXTERNAL_FLASH && !NKV_PORT_STM32F407_HAL
+void nkv_port_bind(nkv_read_fn read, nkv_write_fn write, nkv_erase_fn erase)
+{
+    g_flash_ops.read  = read;
+    g_flash_ops.write = write;
+    g_flash_ops.erase = erase;
+}
+#endif
+
+#if defined(NLOG_FLASH_BASE)
+_Static_assert(NKV_FLASH_BASE + NKV_FLASH_SIZE <= NLOG_FLASH_BASE, "KV overlaps log");
+_Static_assert(NLOG_FLASH_BASE + NKV_SECTOR_SIZE * NLOG_SECTOR_COUNT <= 0x08100000u, "Log exceeds 1 MiB Flash");
+
+nkv_flash_ops_t nkv_port_log_ops(void)
+{
+    nkv_flash_ops_t ops = g_flash_ops;
+    ops.base            = NLOG_FLASH_BASE;
+    ops.sector_count    = NLOG_SECTOR_COUNT;
+    return ops;
+}
+#endif
 
 #if NKV_ASYNC_ENABLE
 nkv_err_t nkv_init_async(void)
