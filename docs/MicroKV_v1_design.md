@@ -1,5 +1,7 @@
 # MicroKV v1 方案设计
 
+> **设计草案，尚未实现。** 当前发布接口见 [NanoKV.h](../include/NanoKV.h) 和 [NanoLog.h](../include/NanoLog.h)。本草案的 `mkv_*` 接口、扇区头与记录格式均不同于现有 NanoKV v4。若要采用此方案，需先确定旧数据迁移和兼容策略。
+
 ## 目标
 
 MicroKV v1 的目标是替代当前过复杂的 NanoKV 主实现，提供一个更小、更容易验证的嵌入式 Flash KV 存储模块。

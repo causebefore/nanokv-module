@@ -41,7 +41,6 @@
 #define NKV_CRC_SIZE            2      /* CRC校验大小 */
 #define NKV_SECTOR_HDR_SIZE     4      /* 扇区头大小 */
 #define NKV_MAX_TRACKED_SECTORS 16     /* 最大跟踪扇区数（磨损均衡统计） */
-#define NKV_FOREACH_MAX_KEYS    64     /* foreach 最大处理键数 */
 
 /* ==================== 错误码 ==================== */
 typedef enum
@@ -148,11 +147,11 @@ typedef struct
     uint32_t        erase_count[NKV_MAX_TRACKED_SECTORS]; /* 各扇区擦除次数 */
     uint32_t        gc_count;                             /* GC执行总次数 */
     uint32_t        write_count;                          /* 总写入次数 */
+    uint8_t         gc_src_sector;
+    uint32_t        gc_src_offset;
+    uint8_t         gc_active;
 #if NKV_INCREMENTAL_GC
-    uint8_t  gc_src_sector;
-    uint32_t gc_src_offset;
-    uint8_t  gc_active;
-    uint8_t  gc_bitmap[32];
+    uint8_t gc_bitmap[32];
 #endif
     const nkv_default_t* defaults;
     uint16_t             default_count;
@@ -181,8 +180,9 @@ typedef struct
 
 /* 初始化相关（由port层调用） */
 nkv_err_t nkv_internal_init(const nkv_flash_ops_t* ops); /* 内部初始化 */
-nkv_err_t nkv_scan(void);                                /* 扫描并恢复状态 */
-nkv_err_t nkv_format(void);                              /* 格式化存储区 */
+/* 仅自动初始化空白分区。无有效头的非空分区返回 NKV_ERR_INVALID，读失败返回 NKV_ERR_FLASH。 */
+nkv_err_t nkv_scan(void);
+nkv_err_t nkv_format(void); /* 格式化存储区 */
 
 /* 遍历回调：返回 0 继续，非 0 停止 */
 typedef uint8_t (*nkv_foreach_fn)(const char* key, const void* value, uint8_t val_len, void* ctx);

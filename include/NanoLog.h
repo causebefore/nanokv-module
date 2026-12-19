@@ -9,7 +9,7 @@
  * - 变长条目：每条日志包含序号、时间戳、级别、变长数据
  * - 掉电安全：二阶段提交(WRITING->VALID)确保原子写入
  * - CRC校验：MODBUS CRC16保障数据完整性
- * - 双向迭代：支持从最新到最旧或从最旧到最新遍历
+ * - 顺序迭代：从最旧到最新遍历
  * - 零动态分配：所有内存静态分配，适合MCU
  *
  * @note 使用独立的Flash分区，通过nkv_flash_ops_t复用NanoKV的Flash接口
@@ -74,7 +74,7 @@ extern "C"
         uint8_t  sector_idx;    /* 当前扇区索引 */
         uint32_t sector_offset; /* 当前扇区内偏移 */
         uint8_t  finished;      /* 遍历结束标记 */
-        uint8_t  direction;     /* 0=从旧到新, 1=从新到旧 */
+        uint8_t  direction;     /* 当前仅支持 0=从旧到新 */
     } nlog_iter_t;
 
     /* 迭代器返回的日志信息 */
@@ -111,9 +111,11 @@ extern "C"
 
     /* ==================== API ==================== */
 
-    /* 初始化/格式化 */
-    nkv_err_t nlog_init(const nkv_flash_ops_t* ops); /* 初始化并扫描恢复 */
-    nkv_err_t nlog_format(void);                     /* 格式化全部日志扇区 */
+    /* 仅全 0xFF 分区自动建日志。发现 KV 扇区或无日志头的非空分区时返回 NKV_ERR_INVALID，
+     * 读取失败返回 NKV_ERR_FLASH。上述情况均不会写入或擦除 Flash。 */
+    nkv_err_t nlog_init(const nkv_flash_ops_t* ops);
+    /* 显式擦除已配置分区并重建日志，包括分区内原有的非日志数据。 */
+    nkv_err_t nlog_format(void);
 
     /* 写入日志 */
     nkv_err_t nlog_write(nlog_level_t level, uint32_t timestamp, const void* data, uint8_t len);

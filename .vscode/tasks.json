@@ -1,46 +1,31 @@
 {
     "version": "2.0.0",
+    "options": { "cwd": "${workspaceFolder}" },
     "tasks": [
         {
-            "label": "Build NanoKV tests",
-            "type": "shell",
-            "command": "powershell",
-            "args": [
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "New-Item -ItemType Directory -Force build | Out-Null; clang -g -I include tests/NanoKV_test.c src/NanoKV.c port/NanoKV_port.c -o build/NanoKV_test.exe"
-            ],
-            "options": {
-                "cwd": "${workspaceFolder}"
-            },
-            "problemMatcher": [
-                "$gcc"
-            ],
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            }
+            "label": "配置桌面测试",
+            "type": "process",
+            "command": "cmake",
+            "args": ["-S", ".", "-B", "build/debug", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_C_COMPILER=clang"],
+            "problemMatcher": []
         },
         {
-            "label": "Build NanoLog tests",
-            "type": "shell",
-            "command": "powershell",
-            "args": [
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "New-Item -ItemType Directory -Force build | Out-Null; clang -g -I include tests/NanoLog_test.c src/NanoLog.c -o build/NanoLog_test.exe"
-            ],
-            "options": {
-                "cwd": "${workspaceFolder}"
-            },
-            "problemMatcher": [
-                "$gcc"
-            ],
-            "group": "build"
+            "label": "构建桌面测试",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--build", "build/debug"],
+            "dependsOn": "配置桌面测试",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "运行桌面测试",
+            "type": "process",
+            "command": "ctest",
+            "args": ["--test-dir", "build/debug", "--output-on-failure"],
+            "dependsOn": "构建桌面测试",
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": []
         }
     ]
 }

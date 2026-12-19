@@ -8,23 +8,26 @@
 #define __NANOKV_CFG_H
 
 /* 键值长度配置 */
-#define NKV_MAX_KEY_LEN   16  /* 最大键名长度(字节)，建议8-16 */
+#define NKV_MAX_KEY_LEN   16  /* 键名缓冲区字节数，含末尾空字符 */
 #define NKV_MAX_VALUE_LEN 255 /* 最大值长度(字节)，受限于uint8_t */
 
-/* 遍历配置 */
-#define NKV_FOREACH_MAX_KEYS 64 /* nkv_foreach 最大追踪键数量 */
+/* 命名空间批量删除配置 */
+#define NKV_FOREACH_MAX_KEYS 64 /* 一次收集的键数量上限 */
 
 /* 版本自动更新配置 */
 #define NKV_SETTING_VER 1 /* 配置版本号，增加新默认参数时需递增此值 */
 
 /* 缓存配置 */
-#define NKV_CACHE_ENABLE 1 /* 启用LFU缓存：0=禁用, 1=启用 */
-#define NKV_CACHE_SIZE   4 /* 缓存条目数量 */
+#ifndef NKV_CACHE_ENABLE
+    #define NKV_CACHE_ENABLE 1 /* 启用LFU缓存：0=禁用, 1=启用 */
+#endif
+#define NKV_CACHE_SIZE 4 /* 缓存条目数量 */
 
-/* 增量GC配置 */
-#define NKV_INCREMENTAL_GC       1  /* 启用增量GC：0=禁用(全量GC), 1=启用 */
-#define NKV_GC_ENTRIES_PER_WRITE 2  /* 每次写入后迁移的条目数，建议1-4 */
-#define NKV_GC_THRESHOLD_PERCENT 70 /* GC触发阈值(使用率%)，建议60-80 */
+/* 所有扇区均已使用时，回收最旧的非活动扇区 */
+#ifndef NKV_INCREMENTAL_GC
+    #define NKV_INCREMENTAL_GC 1 /* 启用增量GC：0=禁用, 1=启用 */
+#endif
+#define NKV_GC_ENTRIES_PER_WRITE 2 /* 每次写入后最多迁移的条目数，建议1-4 */
 
 /* 可靠性增强配置 */
 #define NKV_VERIFY_ON_READ      1 /* 读取时CRC校验：0=禁用, 1=启用 */
@@ -32,9 +35,11 @@
 #define NKV_SKIP_UNCHANGED      1 /* 值未变化时跳过写入：0=禁用, 1=启用 */
 
 /* 命名空间配置 */
-#define NKV_NS_ENABLE    1   /* 启用命名空间：0=禁用, 1=启用 */
+#ifndef NKV_NS_ENABLE
+    #define NKV_NS_ENABLE 1 /* 启用命名空间：0=禁用, 1=启用 */
+#endif
 #define NKV_NS_SEPARATOR ':' /* 命名空间分隔符 */
-#define NKV_NS_MAX_LEN   8   /* 命名空间最大长度 */
+#define NKV_NS_MAX_LEN   8   /* 命名空间缓冲区字节数，含末尾空字符 */
 
 /* 打印调试配置 */
 #define NKV_DEBUG_ENABLE 1

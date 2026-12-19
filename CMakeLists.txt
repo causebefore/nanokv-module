@@ -1,0 +1,55 @@
+cmake_minimum_required(VERSION 3.20)
+project(NanoStorage LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+add_library(NanoKV STATIC src/NanoKV.c port/NanoKV_port.c port/NanoKV_stm32f407.c)
+add_library(NanoLog STATIC src/NanoLog.c)
+target_include_directories(NanoKV PUBLIC include)
+target_include_directories(NanoLog PUBLIC include)
+
+include(CTest)
+if(NOT BUILD_TESTING)
+    return()
+endif()
+
+option(NKV_TEST_MATRIX "Test all combinations of GC, cache and namespace" OFF)
+option(NKV_TEST_UNITY "Build Unity and partition tests (requires the Unity submodule)" ON)
+
+function(storage_test target)
+    add_executable(${target} ${ARGN})
+    target_include_directories(${target} PRIVATE include)
+    add_test(NAME ${target} COMMAND ${target})
+endfunction()
+
+storage_test(NanoKV_test tests/NanoKV_test.c)
+target_link_libraries(NanoKV_test PRIVATE NanoKV)
+storage_test(NanoLog_test tests/NanoLog_test.c)
+target_link_libraries(NanoLog_test PRIVATE NanoLog)
+
+if(NKV_TEST_UNITY)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Unity/src/unity.c")
+        message(FATAL_ERROR "Run git submodule update --init -- Unity or use -DNKV_TEST_UNITY=OFF")
+    endif()
+    add_library(unity_test STATIC Unity/src/unity.c)
+    target_include_directories(unity_test PUBLIC Unity/src tests/unity)
+    target_compile_definitions(unity_test PUBLIC UNITY_INCLUDE_CONFIG_H)
+    storage_test(NanoKV_unity tests/unity/test_nanokv.c)
+    target_link_libraries(NanoKV_unity PRIVATE NanoKV unity_test)
+    storage_test(NanoPartitions_test tests/unity/test_partitions.c)
+    target_link_libraries(NanoPartitions_test PRIVATE NanoKV NanoLog unity_test)
+endif()
+
+if(NKV_TEST_MATRIX)
+    # 111 is the default NanoKV_test. Compile each variant and its test with the same public types.
+    foreach(bits IN ITEMS 000 001 010 011 100 101 110)
+        string(SUBSTRING "${bits}" 0 1 gc)
+        string(SUBSTRING "${bits}" 1 1 cache)
+        string(SUBSTRING "${bits}" 2 1 ns)
+        storage_test(NanoKV_${bits} tests/NanoKV_test.c src/NanoKV.c)
+        target_compile_definitions(NanoKV_${bits} PRIVATE NKV_INCREMENTAL_GC=${gc}
+            NKV_CACHE_ENABLE=${cache} NKV_NS_ENABLE=${ns})
+    endforeach()
+endif()

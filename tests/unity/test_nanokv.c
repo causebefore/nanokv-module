@@ -1,7 +1,7 @@
 /**
  * @file test_nanokv.c
  * @brief NanoKV 模块 Unity 单元测试
- * @details 覆盖全部公有 API 的正常路径、边界值、空指针、错误码等测试类别。
+ * @details 覆盖 NanoKV 核心 API 的正常路径、边界值、空指针、错误码等测试类别。
  *          使用内存模拟 4 个 4KB Flash 扇区，NOR Flash 1→0 写入语义。
  */
 
@@ -115,7 +115,7 @@ void setUp(void)
     g_flash_write_count = 0;
     g_flash_erase_count = 0;
     flash_fault_reset();
-    reinit_nkv();
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
 }
 
 void tearDown(void)
@@ -233,6 +233,7 @@ void test_NanoKV_Scan_BlankFlash(void)
     build_flash_ops(&ops);
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_internal_init(&ops));
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_scan());
+    TEST_ASSERT_EQUAL_UINT32(0, g_flash_erase_count);
 }
 
 /* 掉电恢复：写入数据后重装载 */
@@ -388,13 +389,15 @@ void test_NanoKV_Set_NullValueWithNonZeroLen(void)
     TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_set("key", NULL, 4));
 }
 
-/* 错误码：len 超过最大值 */
+/* 字符串入口在长度转换为 uint8_t 前必须拒绝超限输入。 */
 void test_NanoKV_Set_ValueLenExceedsMax(void)
 {
-    uint8_t buf[1];
-    /* NKV_MAX_VALUE_LEN 是 255(uint8_t 最大值)，无法通过 uint8_t 传入 256，
-       此处验证 NKV_MAX_VALUE_LEN 本身是合法的（已由 MaxValueLength 测试覆盖） */
-    TEST_PASS();
+    char value[NKV_MAX_VALUE_LEN + 2];
+    memset(value, 'x', sizeof(value) - 1);
+    value[sizeof(value) - 1] = '\0';
+    uint32_t writes          = g_flash_write_count;
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_set_str("too_long", value));
+    TEST_ASSERT_EQUAL_UINT32(writes, g_flash_write_count);
 }
 
 /* 错误码：未初始化时调用 */
@@ -1080,7 +1083,7 @@ void test_Storage_TwoPhaseCommitSafety(void)
 {
     /* 写入一个值 */
     uint32_t val = 999;
-    nkv_set("safe", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("safe", &val, sizeof(val)));
 
     /* 模拟掉电：在第 1 次写入时失败（写入 WRITING 状态的记录时） */
     g_flash_write_fail_at = 1;
@@ -1088,8 +1091,9 @@ void test_Storage_TwoPhaseCommitSafety(void)
     nkv_err_t err         = nkv_set("safe", &val2, sizeof(val2));
     flash_fault_reset();
 
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_FLASH, err);
     /* 掉电后重启 */
-    reinit_nkv();
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
 
     /* 原始值应仍然有效 */
     uint32_t rv = 0;
@@ -1104,15 +1108,7 @@ void test_NanoKV_FlashWriteFail_ReturnsError(void)
 
     uint32_t  val = 1;
     nkv_err_t err = nkv_set("fail", &val, sizeof(val));
-    /* 写入过程中某步可能失败 */
-    if (err != NKV_OK)
-    {
-        TEST_ASSERT_EQUAL_INT32(NKV_ERR_FLASH, err);
-    }
-    else
-    {
-        TEST_PASS(); /* 如果第 2 次写入不在关键路径，则 set 可能仍成功 */
-    }
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_FLASH, err);
     flash_fault_reset();
 }
 

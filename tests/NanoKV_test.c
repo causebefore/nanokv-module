@@ -1,6 +1,6 @@
 /**
  * @file NanoKV_test.c
- * @brief NanoKV 完整功能测试 - 含27个测试
+ * @brief NanoKV 功能与 Flash 故障恢复测试
  * @note 使用内存模拟 4 个 Flash 扇区，支持 NOR Flash 1→0 写入语义
  */
 
@@ -147,10 +147,12 @@ static void flash_fault_reset(void)
 
 static int mock_flash_read(uint32_t addr, uint8_t* buf, uint32_t len)
 {
-    if (g_flash_read_fail_at > 0 && --g_flash_read_fail_at == 0)
-        return -1;
     if (flash_range_check(addr, len) != 0)
         return -1;
+    if (g_flash_read_fail_at > 0 && --g_flash_read_fail_at == 0)
+    {
+        return -1;
+    }
     memcpy(buf, &g_flash[addr], len);
     return 0;
 }
@@ -323,7 +325,7 @@ static void test_kv_defaults(void)
     };
 
     nkv_set_defaults(defaults, sizeof(defaults) / sizeof(defaults[0]));
-    TEST_ASSERT(1, "nkv_set_defaults() called");
+    TEST_ASSERT(nkv_find_default("brightness") == defaults, "defaults registered");
 
     /* 未写入时，使用 get_default 获取默认值 */
     uint32_t  brightness = 0;
@@ -382,7 +384,8 @@ static void test_cache(void)
 
     /* 清除缓存 */
     nkv_cache_clear();
-    TEST_ASSERT(1, "nkv_cache_clear() called");
+    nkv_cache_stats(&stats);
+    TEST_ASSERT(stats.hit_count == 0 && stats.miss_count == 0, "nkv_cache_clear resets counters");
 
     print_usage();
 }
@@ -424,55 +427,33 @@ static void test_alignment(void)
     print_usage();
 }
 
-/* 5. 全量 GC 测试 */
+/* 5. 验证回收后可以复用空间，不能只判断扇区序号是否变化。 */
 static void test_full_gc(void)
 {
-    printf("\n=== 5. 全量 GC 测试 ===\n");
+    printf("\n=== 5. GC 空间复用测试 ===\n");
 
-    nkv_instance_t* inst = nkv_get_instance();
+    TEST_ASSERT(nkv_format() == NKV_OK, "format before GC");
+    TEST_ASSERT(nkv_set_u32("keep", 42) == NKV_OK, "keep a live record in the oldest sector");
 
-    /* 先格式化，确保干净状态 */
-    nkv_format();
-    printf("  [INFO] Formatted, active_sector=%u, write_offset=%u\n",
-           inst->active_sector,
-           (unsigned) inst->write_offset);
-
-    /* 填充多个扇区以触发全量 GC */
-    char     key[16];
-    uint8_t  val[64];
-    uint32_t fill_count = 0;
-
-    memset(val, 0x55, sizeof(val));
-
-    /* 写入数据直到填满多个扇区 */
-    for (int i = 0; i < 200; i++)
+    /* 写入量超过两倍物理容量，任一轮失败都不能用缓存命中掩盖。 */
+    uint8_t  data[128] = {0};
+    uint32_t seq;
+    for (seq = 1; seq <= 256; seq++)
     {
-        snprintf(key, sizeof(key), "fgc%d", i);
-        if (nkv_set(key, val, 32) != NKV_OK)
-            break;
-        fill_count++;
-    }
-    printf("  [INFO] Filled %u entries, active_sector=%u\n", (unsigned) fill_count, inst->active_sector);
-
-    /* 验证数据完整性（抽样检查） */
-    uint8_t read_val[64];
-    uint8_t len;
-    int     valid_count = 0;
-    for (int i = 0; i < (int) fill_count; i += 10)
-    {
-        snprintf(key, sizeof(key), "fgc%d", i);
-        if (nkv_get(key, read_val, sizeof(read_val), &len) == NKV_OK && len == 32)
+        memcpy(data, &seq, sizeof(seq));
+        if (nkv_set("hot", data, sizeof(data)) != NKV_OK)
         {
-            valid_count++;
+            break;
         }
     }
-    printf("  [INFO] Verified %d sampled entries after GC\n", valid_count);
-    TEST_ASSERT(valid_count > 0, "Data integrity after full GC");
-
-    /* 检查扇区切换是否发生 */
-    TEST_ASSERT(inst->sector_seq > 1, "Sector sequence increased (GC occurred)");
-    printf("  [INFO] sector_seq=%u (should > 1 if GC occurred)\n", inst->sector_seq);
-
+    TEST_ASSERT(seq == 257, "all 256 updates should fit after recycling");
+    TEST_ASSERT(nkv_get_instance()->gc_count > 0, "at least one sector was reclaimed");
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "reboot after GC");
+    uint32_t value = 0;
+    TEST_ASSERT(nkv_get_u32("keep", &value) == NKV_OK && value == 42, "cold key survives GC");
+    TEST_ASSERT(nkv_get("hot", data, sizeof(data), NULL) == NKV_OK, "read latest value from Flash");
+    memcpy(&value, data, sizeof(value));
+    TEST_ASSERT(value == 256, "recovered last committed update");
     print_usage();
 }
 
@@ -632,7 +613,7 @@ static void test_performance_benchmark(void)
     printf("  [PERF] DEL %d entries: %.1fus total, %.2fus/op\n", count, elapsed, elapsed / count);
     PERF_ADD(del, elapsed);
 
-    TEST_ASSERT(1, "Performance benchmark completed");
+
     print_usage();
 }
 
@@ -742,20 +723,17 @@ static void test_version_sync(void)
     err               = nkv_get("sync_mode", &read_mode, sizeof(read_mode), &len);
     TEST_ASSERT(err == NKV_OK && read_mode == 2, "sync_mode synced to 2");
 
-    /* 修改值后重新同步，不应覆盖已有值 - 禁用，会导致GC崩溃 */
-#if 0
+    /* 修改值后重新同步，不应覆盖已有值。 */
     uint32_t new_vol = 100;
-    nkv_set("sync_vol", &new_vol, sizeof(new_vol));
+    TEST_ASSERT(nkv_set("sync_vol", &new_vol, sizeof(new_vol)) == NKV_OK, "update default");
 
     /* 再次设置默认值（版本未变，不应重新同步） */
     nkv_set_defaults(defaults, 2);
 
     read_vol = 0;
-    nkv_get("sync_vol", &read_vol, sizeof(read_vol), &len);
+    TEST_ASSERT(nkv_get("sync_vol", &read_vol, sizeof(read_vol), &len) == NKV_OK, "read updated value");
     TEST_ASSERT(read_vol == 100, "sync_vol preserved after re-sync (100)");
-#endif
 
-    TEST_ASSERT(1, "Version sync test partial (GC operations disabled)");
 
     print_usage();
 }
@@ -936,66 +914,126 @@ static void test_flash_erase_counting(void)
 
 /* ==================== Group B: Power-fail Safety (18-21) ==================== */
 
+static int fail_first_key_read(uint32_t addr, uint8_t* buf, uint32_t len)
+{
+    /* 只在同步默认值比对第一个键名时失败，后续 Flash 读恢复正常。 */
+    if (addr == NKV_SECTOR_HDR_SIZE + NKV_HEADER_SIZE)
+    {
+        nkv_get_instance()->flash.read = mock_flash_read;
+        return -1;
+    }
+    return mock_flash_read(addr, buf, len);
+}
+
+/* 同步默认值时读取失败，不应把已有配置当作缺失，也不能写入新版本号。 */
+static void test_default_lookup_read_failure(void)
+{
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    reinit_nkv();
+    TEST_ASSERT(nkv_set_u32("x", 99) == NKV_OK, "save user value before syncing defaults");
+    const uint32_t      factory    = 25;
+    const nkv_default_t defaults[] = {
+        {"x", &factory, sizeof(factory)}
+    };
+    uint32_t writes                = g_flash_write_count;
+    nkv_get_instance()->flash.read = fail_first_key_read;
+    nkv_set_defaults(defaults, 1);
+    TEST_ASSERT(nkv_get_instance()->flash.read == mock_flash_read && g_flash_write_count == writes,
+                "failed lookup leaves user value and version untouched");
+    reinit_nkv();
+    uint32_t value;
+    TEST_ASSERT(nkv_get_u32("x", &value) == NKV_OK && value == 99, "default does not replace user value");
+}
+
+static void test_scan_read_failure(void)
+{
+    printf("\n=== 启动扫描读取失败测试 ===\n");
+
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    g_flash_read_fail_at = TEST_SECTOR_COUNT + 1; /* 首次格式化前探测空白扇区 */
+    uint32_t writes      = g_flash_write_count;
+    uint32_t erases      = g_flash_erase_count;
+    TEST_ASSERT(reinit_nkv() == NKV_ERR_FLASH, "blank check reports a read failure");
+    TEST_ASSERT(g_flash_write_count == writes && g_flash_erase_count == erases,
+                "failed blank check leaves flash untouched");
+
+    flash_fault_reset();
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "initialize flash after a failed blank check");
+    TEST_ASSERT(nkv_set_u32("volume", 50) == NKV_OK, "write a value before reboot");
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    ops.read = fail_first_key_read;
+    TEST_ASSERT(nkv_internal_init(&ops) == NKV_OK, "initialize before synchronizing defaults");
+    const nkv_default_t defaults[] = {NKV_DEF_INT("volume", 99)};
+    nkv_set_defaults(defaults, NKV_DEFAULT_SIZE(defaults));
+    TEST_ASSERT(nkv_scan() == NKV_ERR_FLASH, "default synchronization reports a failed lookup");
+    TEST_ASSERT(nkv_scan() == NKV_OK, "retry default synchronization after a read failure");
+    uint32_t volume = 0;
+    TEST_ASSERT(nkv_get_u32("volume", &volume) == NKV_OK && volume == 50, "default does not overwrite a stored value");
+    flash_snapshot_save();
+
+    /* 逐次注入一次读故障，覆盖扇区头、条目、写入尾部探测和版本读取。 */
+    for (int32_t fail_at = 1;; fail_at++)
+    {
+        flash_snapshot_restore();
+        writes               = g_flash_write_count;
+        erases               = g_flash_erase_count;
+        g_flash_read_fail_at = fail_at;
+        nkv_err_t err        = reinit_nkv();
+        if (g_flash_read_fail_at > 0)
+        {
+            flash_fault_reset();
+            TEST_ASSERT(err == NKV_OK, "reboot succeeds when all reads succeed");
+            break;
+        }
+
+        TEST_ASSERT(err == NKV_ERR_FLASH && !nkv_get_instance()->initialized, "a failed scan leaves storage offline");
+        TEST_ASSERT(g_flash_write_count == writes && g_flash_erase_count == erases,
+                    "a failed scan never erases or writes");
+        TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "failed scan preserves Flash");
+        TEST_ASSERT(nkv_scan() == NKV_OK, "retry scan after a transient read failure");
+        uint32_t value = 0;
+        TEST_ASSERT(nkv_get_u32("volume", &value) == NKV_OK && value == 50, "retry recovers the original value");
+    }
+    print_usage();
+}
+
+static void test_scan_unknown_partition(void)
+{
+    printf("\n=== 未识别的非空分区保护测试 ===\n");
+
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    g_flash[TEST_FLASH_SIZE - 1] = 0x12; /* 扇区头均为空，但分区尾部已有数据 */
+    uint32_t writes              = g_flash_write_count;
+    uint32_t erases              = g_flash_erase_count;
+    TEST_ASSERT(reinit_nkv() == NKV_ERR_INVALID, "reject a nonempty partition without a KV header");
+    TEST_ASSERT(!nkv_get_instance()->initialized, "unrecognized storage stays offline");
+    TEST_ASSERT(g_flash_write_count == writes && g_flash_erase_count == erases && g_flash[TEST_FLASH_SIZE - 1] == 0x12,
+                "scan preserves unrecognized data");
+    TEST_ASSERT(nkv_format() == NKV_OK && g_flash[TEST_FLASH_SIZE - 1] == 0xFF, "explicit format clears the partition");
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "explicitly formatted storage is usable after reboot");
+    print_usage();
+}
+
 /* B1: KV 写入掉电安全测试 */
 static void test_powerfail_kv_set(void)
 {
     printf("\n=== 15. KV 写入掉电安全测试 ===\n");
 
-    /* 重新初始化 */
-    memset(g_flash, 0xFF, sizeof(g_flash));
-    reinit_nkv();
-
-    /* 写入原始值 */
-    uint32_t original = 12345;
-    nkv_set("pf_key", &original, sizeof(original));
-
-    /* 保存快照 */
-    flash_snapshot_save();
-
-    /* 尝试不同的故障注入点，找到能触发失败的点 */
-    uint8_t fail_injected = 0;
-    for (int32_t fail_at = 1; fail_at <= 10 && !fail_injected; fail_at++)
+    /* 第一次写 WRITING，第二次提交 VALID，第三次清理旧值。直接从故障现场重启。 */
+    for (int32_t fail_at = 1; fail_at <= 3; fail_at++)
     {
-        /* 恢复快照 */
-        flash_snapshot_restore();
-
-        /* 重新初始化以刷新内部状态 */
-        reinit_nkv();
-
-        /* 设置故障注入点 */
+        memset(g_flash, 0xFF, sizeof(g_flash));
+        TEST_ASSERT(reinit_nkv() == NKV_OK, "initialize before power failure");
+        TEST_ASSERT(nkv_set_u32("pf_key", 12345) == NKV_OK, "write initial value");
         g_flash_write_fail_at = fail_at;
-
-        /* 尝试写入新值 */
-        uint32_t  new_val = 99999;
-        nkv_err_t err     = nkv_set("pf_key", &new_val, sizeof(new_val));
-
-        if (err != NKV_OK)
-        {
-            /* 写入失败，恢复快照（模拟掉电丢失） */
-            flash_snapshot_restore();
-            reinit_nkv();
-
-            /* 验证原始值仍然存在 */
-            uint32_t  read_val = 0;
-            uint8_t   len;
-            nkv_err_t get_err = nkv_get("pf_key", &read_val, sizeof(read_val), &len);
-
-            if (get_err == NKV_OK && read_val == 12345)
-            {
-                printf("  [INFO] Power fail test passed with fail_at=%ld\n", (long) fail_at);
-                TEST_ASSERT(1, "Original value preserved after power fail during write");
-                fail_injected = 1;
-            }
-        }
+        TEST_ASSERT(nkv_set_u32("pf_key", 99999) == NKV_ERR_FLASH, "update reports the injected failure");
+        flash_fault_reset();
+        TEST_ASSERT(reinit_nkv() == NKV_OK, "restart without rolling back Flash");
+        uint32_t expected = fail_at == 3 ? 99999 : 12345;
+        uint32_t actual   = 0;
+        TEST_ASSERT(nkv_get_u32("pf_key", &actual) == NKV_OK && actual == expected, "last committed value survives");
     }
-
-    if (!fail_injected)
-    {
-        printf("  [WARN] Could not inject failure, but test logic is valid\n");
-        TEST_ASSERT(1, "Test logic verified (failure injection may need adjustment)");
-    }
-
-    flash_fault_reset();
     print_usage();
 }
 
@@ -1063,7 +1101,6 @@ static void test_update_cleanup_failure_gc_keeps_new_value(void)
     err = nkv_get("upd_pf", &read_val, sizeof(read_val), &len);
     TEST_ASSERT(err == NKV_OK && read_val == new_val, "new value is visible after reboot");
 
-#if NKV_INCREMENTAL_GC
     /* 重复更新同一个键，给源扇区留下可回收空间，直到完成一次 GC。 */
     nkv_instance_t* inst = nkv_get_instance();
     for (uint32_t i = 0; i < 1024 && !inst->gc_count; i++)
@@ -1077,57 +1114,8 @@ static void test_update_cleanup_failure_gc_keeps_new_value(void)
     err = nkv_get("upd_pf", &read_val, sizeof(read_val), &len);
     TEST_ASSERT(err == NKV_OK && read_val == new_val, "new value survives later GC");
     TEST_ASSERT(!nkv_exists("del_pf"), "deleted key stays absent after GC");
-#endif
 
     print_usage();
-}
-
-/* 读扇区头或首条记录失败时，不得格式化或覆盖已写数据。 */
-static void test_scan_read_failure(void)
-{
-    memset(g_flash, 0xFF, sizeof(g_flash));
-    reinit_nkv();
-    TEST_ASSERT(nkv_set_u32("x", 123) == NKV_OK, "persist a value before restart");
-    flash_snapshot_save();
-    const int32_t fail_at[] = {1, TEST_SECTOR_COUNT + 1};
-    for (size_t i = 0; i < sizeof(fail_at) / sizeof(fail_at[0]); i++)
-    {
-        g_flash_read_fail_at = fail_at[i];
-        TEST_ASSERT(reinit_nkv() == NKV_ERR_FLASH, "scan reports read failure");
-        flash_fault_reset();
-        TEST_ASSERT(memcmp(g_flash, g_flash_snapshot, sizeof(g_flash)) == 0, "failed scan preserves Flash");
-    }
-    TEST_ASSERT(reinit_nkv() == NKV_OK, "scan succeeds after reads recover");
-}
-
-static int fail_first_key_read(uint32_t addr, uint8_t* buf, uint32_t len)
-{
-    if (addr == NKV_SECTOR_HDR_SIZE + NKV_HEADER_SIZE && len == 1)
-    {
-        nkv_get_instance()->flash.read = mock_flash_read;
-        return -1;
-    }
-    return mock_flash_read(addr, buf, len);
-}
-
-/* 同步默认值时读取失败，不应把已有配置当作缺失，也不能写入新版本号。 */
-static void test_default_lookup_read_failure(void)
-{
-    memset(g_flash, 0xFF, sizeof(g_flash));
-    reinit_nkv();
-    TEST_ASSERT(nkv_set_u32("x", 99) == NKV_OK, "save user value before syncing defaults");
-    const uint32_t      factory    = 25;
-    const nkv_default_t defaults[] = {
-        {"x", &factory, sizeof(factory)}
-    };
-    uint32_t writes                = g_flash_write_count;
-    nkv_get_instance()->flash.read = fail_first_key_read;
-    nkv_set_defaults(defaults, 1);
-    TEST_ASSERT(nkv_get_instance()->flash.read == mock_flash_read && g_flash_write_count == writes,
-                "failed lookup leaves user value and version untouched");
-    reinit_nkv();
-    uint32_t value;
-    TEST_ASSERT(nkv_get_u32("x", &value) == NKV_OK && value == 99, "default does not replace user value");
 }
 
 /* B3: GC 掉电安全测试 */
@@ -1135,150 +1123,45 @@ static void test_powerfail_gc(void)
 {
     printf("\n=== 16. GC 掉电安全测试 ===\n");
 
-    /* 重新初始化 */
     memset(g_flash, 0xFF, sizeof(g_flash));
-    reinit_nkv();
-
-    /* 填充数据以触发GC */
-    char     key[16];
-    uint32_t val = 0x12345678;
-
-    for (int i = 0; i < 50; i++)
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "initialize before source erase failure");
+    TEST_ASSERT(nkv_set_u32("cold", 42) == NKV_OK, "write key to migrate");
+    g_flash_erase_fail_at = 1;
+    nkv_err_t err         = NKV_OK;
+    uint32_t  seq;
+    for (seq = 0; seq < 1024; seq++)
     {
-        snprintf(key, sizeof(key), "gc_pf_%d", i);
-        nkv_set(key, &val, sizeof(val));
-    }
-
-    /* 保存快照 */
-    flash_snapshot_save();
-
-    /* 尝试在写入时注入故障 */
-    uint8_t fail_injected = 0;
-    for (int32_t fail_at = 1; fail_at <= 15 && !fail_injected; fail_at++)
-    {
-        flash_snapshot_restore();
-        reinit_nkv();
-
-        g_flash_write_fail_at = fail_at;
-
-        /* 触发GC的写入 */
-        snprintf(key, sizeof(key), "gc_pf_trigger");
-        nkv_err_t err = nkv_set(key, &val, sizeof(val));
-
-        (void) err; /* 无论成功与否，检查数据完整性 */
-
-        /* 如果发生故障或正常完成，检查已有数据 */
-        uint8_t data_ok = 1;
-        for (int i = 0; i < 50 && data_ok; i++)
+        err = nkv_set_u32("f", seq);
+        if (err != NKV_OK)
         {
-            snprintf(key, sizeof(key), "gc_pf_%d", i);
-            uint32_t  read_val = 0;
-            uint8_t   len;
-            nkv_err_t get_err = nkv_get(key, &read_val, sizeof(read_val), &len);
-            if (get_err != NKV_OK || read_val != 0x12345678)
-            {
-                data_ok = 0;
-            }
-        }
-
-        if (data_ok)
-        {
-            printf("  [INFO] GC power fail test passed with fail_at=%ld\n", (long) fail_at);
-            TEST_ASSERT(1, "Data integrity maintained after power fail during GC");
-            fail_injected = 1;
+            break;
         }
     }
-
-    if (!fail_injected)
-    {
-        /* 重新恢复快照，验证正常情况 */
-        flash_snapshot_restore();
-        reinit_nkv();
-
-        uint8_t data_ok = 1;
-        for (int i = 0; i < 50 && data_ok; i++)
-        {
-            snprintf(key, sizeof(key), "gc_pf_%d", i);
-            uint32_t  read_val = 0;
-            uint8_t   len;
-            nkv_err_t get_err = nkv_get(key, &read_val, sizeof(read_val), &len);
-            if (get_err != NKV_OK || read_val != 0x12345678)
-            {
-                data_ok = 0;
-            }
-        }
-        TEST_ASSERT(data_ok, "Data integrity in normal operation");
-    }
-
+    TEST_ASSERT(err == NKV_ERR_FLASH && g_flash_erase_fail_at == -1, "GC source erase failure reported");
     flash_fault_reset();
+    TEST_ASSERT(nkv_is_sector_valid(0), "source survives failed erase");
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "restart after failed GC erase");
+    uint32_t value = 0;
+    TEST_ASSERT(nkv_get_u32("cold", &value) == NKV_OK && value == 42, "migrated value survives");
+    TEST_ASSERT(nkv_get_u32("f", &value) == NKV_OK && value == seq, "update committed before GC survives");
     print_usage();
 }
 
-/* B4: Format 掉电安全测试 */
+/* B4: 首次擦除失败时，直接从模拟 Flash 重启验证。 */
 static void test_powerfail_format(void)
 {
-    printf("\n=== 17. Format 掉电安全测试 ===\n");
-
-    /* 重新初始化并写入数据 */
+    printf("\n=== 17. Format 首次擦除失败测试 ===\n");
     memset(g_flash, 0xFF, sizeof(g_flash));
-    reinit_nkv();
-
-    uint32_t val = 0xDEADBEEF;
-    nkv_set("format_test_key", &val, sizeof(val));
-
-    /* 保存快照 */
-    flash_snapshot_save();
-
-    /* 尝试在 format 时注入故障 */
-    uint8_t recovery_works = 0;
-    for (int32_t fail_at = 1; fail_at <= 10 && !recovery_works; fail_at++)
-    {
-        flash_snapshot_restore();
-        reinit_nkv();
-
-        g_flash_erase_fail_at = fail_at;
-
-        nkv_err_t err = nkv_format();
-
-        if (err != NKV_OK)
-        {
-            /* Format 失败，检查系统是否可恢复 */
-            flash_snapshot_restore();
-            reinit_nkv();
-
-            /* 验证旧数据是否可访问（应该可以，因为format未完成） */
-            uint32_t  read_val = 0;
-            uint8_t   len;
-            nkv_err_t get_err = nkv_get("format_test_key", &read_val, sizeof(read_val), &len);
-
-            if (get_err == NKV_OK && read_val == 0xDEADBEEF)
-            {
-                /* 重试 format */
-                flash_fault_reset();
-                err = nkv_format();
-
-                if (err == NKV_OK)
-                {
-                    printf("  [INFO] Format recovery test passed with fail_at=%ld\n", (long) fail_at);
-                    TEST_ASSERT(1, "System recoverable after format power fail");
-                    recovery_works = 1;
-                }
-            }
-        }
-    }
-
-    if (!recovery_works)
-    {
-        printf("  [WARN] Could not test recovery path, verifying normal format works\n");
-        flash_snapshot_restore();
-        reinit_nkv();
-
-        flash_fault_reset();
-        nkv_err_t err = nkv_format();
-        TEST_ASSERT(err == NKV_OK, "Normal format succeeds");
-    }
-
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "initialize before format");
+    TEST_ASSERT(nkv_set_u32("format_test_key", 0xDEADBEEF) == NKV_OK, "write value before format");
+    g_flash_erase_fail_at = 1;
+    TEST_ASSERT(nkv_format() == NKV_ERR_FLASH, "first erase failed");
     flash_fault_reset();
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "restart without restoring Flash");
+    uint32_t value = 0;
+    TEST_ASSERT(nkv_get_u32("format_test_key", &value) == NKV_OK && value == 0xDEADBEEF, "failed erase kept data");
+    TEST_ASSERT(nkv_format() == NKV_OK, "format succeeds on retry");
+    TEST_ASSERT(!nkv_exists("format_test_key"), "explicit format removed key");
     print_usage();
 }
 
@@ -1468,6 +1351,82 @@ static void test_gc_incremental_start(void)
 }
 #endif
 
+static int fail_gc_commit_read_once(uint32_t addr, uint8_t* buf, uint32_t len)
+{
+    /* 第四扇区首条是 f，紧随其后的是 GC 搬来的 x，提交前要读回首个对齐单元。 */
+    uint32_t dest = 3 * TEST_SECTOR_SIZE + NKV_SECTOR_HDR_SIZE + 16;
+    if (addr == dest && len == 4)
+    {
+        nkv_get_instance()->flash.read = mock_flash_read;
+        return -1;
+    }
+    return mock_flash_read(addr, buf, len);
+}
+
+static void test_gc_commit_read_failure(void)
+{
+    printf("\n=== GC 提交读取失败后继续写入测试 ===\n");
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "initialize before GC commit failure");
+    TEST_ASSERT(nkv_set_u32("x", 42) == NKV_OK, "write a cold key before GC");
+
+    /* 每扇区 255 条 16 字节记录。前三个扇区填满后，再写 f 触发 GC。 */
+    uint32_t i;
+    for (i = 0; i < 764; i++)
+    {
+        if (nkv_set_u32("f", i) != NKV_OK)
+        {
+            break;
+        }
+    }
+    TEST_ASSERT(i == 764, "fill three sectors before injecting the read fault");
+    nkv_get_instance()->flash.read = fail_gc_commit_read_once;
+    TEST_ASSERT(nkv_set_u32("f", i) == NKV_ERR_FLASH, "GC reports a failed read before committing the migrated key");
+    TEST_ASSERT(nkv_get_instance()->flash.read == mock_flash_read, "GC commit read fault was injected");
+    TEST_ASSERT(nkv_set_u32("y", 99) == NKV_OK, "a different key can be written without reboot");
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "reboot after writing past the uncommitted record");
+    uint32_t value = 0;
+    TEST_ASSERT(nkv_get_u32("x", &value) == NKV_OK && value == 42, "GC source value survives the next write");
+    TEST_ASSERT(nkv_get_u32("y", &value) == NKV_OK && value == 99, "next write survives reboot");
+    print_usage();
+}
+
+static void test_gc_distinct_keys(void)
+{
+    printf("\n=== 无可回收记录时的容量测试 ===\n");
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "initialize before testing distinct keys");
+
+    /* 3 字节键配 255 字节值，对齐后每条 268 字节，每个 4 KiB 扇区容纳 15 条。 */
+    char     key[8];
+    uint8_t  data[255], readback[255];
+    unsigned i;
+    for (i = 0; i < 60; i++)
+    {
+        snprintf(key, sizeof(key), "k%02u", i);
+        memset(data, (int) i, sizeof(data));
+        if (nkv_set(key, data, sizeof(data)) != NKV_OK)
+        {
+            break;
+        }
+    }
+    TEST_ASSERT(i == 60, "GC preserves capacity for 60 distinct records");
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "reboot after filling all four sectors");
+    for (i = 0; i < 60; i++)
+    {
+        snprintf(key, sizeof(key), "k%02u", i);
+        memset(data, (int) i, sizeof(data));
+        uint8_t len = 0;
+        if (nkv_get(key, readback, sizeof(readback), &len) != NKV_OK || len != sizeof(data) ||
+            memcmp(readback, data, sizeof(data)) != 0)
+        {
+            break;
+        }
+    }
+    TEST_ASSERT(i == 60, "all 60 full-length values survive reboot");
+    print_usage();
+}
+
 #if NKV_INCREMENTAL_GC
 static uint8_t g_first_key_reads;
 
@@ -1511,60 +1470,35 @@ static void test_gc_migrate_failure(void)
 {
     printf("\n=== 21. GC 迁移失败测试 ===\n");
 
-    /* 重新初始化 */
     memset(g_flash, 0xFF, sizeof(g_flash));
-    reinit_nkv();
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "initialize before migration failure");
 
-    /* 写入数据直到增量GC激活 */
-    char     key[16];
-    uint8_t  val[48];
-    uint32_t write_count = 0;
-
-    memset(val, 0xDD, sizeof(val));
-
-    for (int i = 0; i < 200 && !nkv_gc_active(); i++)
+    /* 保留一批冷键，反复更新热键，保证有可回收空间和待迁移的记录。 */
+    char key[16];
+    for (unsigned i = 0; i < 8; i++)
     {
-        snprintf(key, sizeof(key), "mig_%d", i);
-        nkv_set(key, val, sizeof(val));
-        write_count++;
+        snprintf(key, sizeof(key), "mig_%u", i);
+        TEST_ASSERT(nkv_set_u32(key, i) == NKV_OK, "write cold value");
     }
-
-    printf("  [INFO] GC active after %u writes: gc_active=%u\n", (unsigned) write_count, nkv_gc_active());
-
-    if (nkv_gc_active())
+    for (uint32_t i = 0; i < 1024 && !nkv_gc_active(); i++)
     {
-        /* 注入写入故障 */
-        g_flash_write_fail_at = 2;
-
-        /* 执行GC步骤 */
-        uint8_t gc_result = nkv_gc_step(10);
-
-        (void) gc_result; /* GC应该因故障而中止 */
-
-        /* 验证GC已中止 */
-        TEST_ASSERT(nkv_gc_active() == 0, "GC aborts cleanly after failure");
-
-        /* 验证现有数据仍然可读 */
-        uint8_t read_val[48];
-        uint8_t len;
-        int     valid = 0;
-
-        for (int i = 0; i < (int) write_count; i += 10)
+        if (nkv_set_u32("hot", i) != NKV_OK)
         {
-            snprintf(key, sizeof(key), "mig_%d", i);
-            if (nkv_get(key, read_val, sizeof(read_val), &len) == NKV_OK)
-                valid++;
+            break;
         }
-
-        TEST_ASSERT(valid > 0, "Existing data still readable after GC failure");
     }
-    else
-    {
-        printf("  [WARN] GC not activated, skipping failure test\n");
-        TEST_ASSERT(1, "GC activation condition not met (test skipped)");
-    }
-
+    TEST_ASSERT(nkv_gc_active(), "GC started before failure injection");
+    g_flash_write_fail_at = 2;
+    nkv_gc_step(10);
+    TEST_ASSERT(g_flash_write_fail_at == -1 && !nkv_gc_active(), "GC aborted on failed commit");
     flash_fault_reset();
+    TEST_ASSERT(reinit_nkv() == NKV_OK, "restart after interrupted migration");
+    for (unsigned i = 0; i < 8; i++)
+    {
+        snprintf(key, sizeof(key), "mig_%u", i);
+        uint32_t value;
+        TEST_ASSERT(nkv_get_u32(key, &value) == NKV_OK && value == i, "all cold values survive interrupted GC");
+    }
     print_usage();
 }
 #endif
@@ -2078,22 +2012,25 @@ int main(void)
     test_flash_erase_counting();
 
     /* ==================== Group B: Power-fail Safety (15-17) ==================== */
-    test_powerfail_kv_set();
-    test_update_cleanup_failure_gc_keeps_new_value();
     test_default_lookup_read_failure();
     test_scan_read_failure();
+    test_scan_unknown_partition();
+    test_powerfail_kv_set();
+    test_update_cleanup_failure_gc_keeps_new_value();
     test_powerfail_gc();
     test_powerfail_format();
 
     /* ==================== Group C: GC Correctness (18-22) ==================== */
     test_gc_no_free_sector();
     test_gc_hash_collision();
+    test_gc_commit_read_failure();
 
 #if NKV_INCREMENTAL_GC
     test_gc_incremental_start();
     test_gc_migrate_failure();
     test_gc_lookup_read_failure();
 #endif
+    test_gc_distinct_keys();
 
     test_gc_stress();
 
