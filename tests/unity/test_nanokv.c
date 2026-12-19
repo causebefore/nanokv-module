@@ -115,7 +115,7 @@ void setUp(void)
     g_flash_write_count = 0;
     g_flash_erase_count = 0;
     flash_fault_reset();
-    reinit_nkv();
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
 }
 
 void tearDown(void)
@@ -182,7 +182,16 @@ void test_NanoKV_InternalInit_SectorCountTooLarge(void)
 {
     nkv_flash_ops_t ops;
     build_flash_ops(&ops);
-    ops.sector_count = 17; /* > NKV_MAX_TRACKED_SECTORS(16) */
+    ops.sector_count = NKV_MAX_TRACKED_SECTORS + 2;
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_internal_init(&ops));
+}
+
+/* 双区需要等量的物理扇区。 */
+void test_NanoKV_InternalInit_OddSectorCount(void)
+{
+    nkv_flash_ops_t ops;
+    build_flash_ops(&ops);
+    ops.sector_count = 3;
     TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_internal_init(&ops));
 }
 
@@ -220,7 +229,8 @@ void test_NanoKV_InternalInit_AlignTooLarge(void)
 /* 正常路径：格式化后 scan 成功 */
 void test_NanoKV_Scan_AfterFormat(void)
 {
-    /* setUp 已完成 init+scan，验证实例状态 */
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_format());
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
     nkv_instance_t* inst = nkv_get_instance();
     TEST_ASSERT_EQUAL_UINT8(1, inst->initialized);
 }
@@ -262,10 +272,11 @@ void test_NanoKV_Scan_RecoverAfterReboot(void)
 void test_NanoKV_Format_ClearsStorage(void)
 {
     uint32_t val = 100;
-    nkv_set("key1", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("key1", &val, sizeof(val)));
 
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_format());
     TEST_ASSERT_EQUAL_UINT8(0, nkv_exists("key1"));
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_NOT_FOUND, nkv_get_u32("key1", &val));
 }
 
 /* 格式化后第一个扇区有效 */
@@ -388,13 +399,19 @@ void test_NanoKV_Set_NullValueWithNonZeroLen(void)
     TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_set("key", NULL, 4));
 }
 
-/* 错误码：len 超过最大值 */
-void test_NanoKV_Set_ValueLenExceedsMax(void)
+/* len 是 uint8_t，按当前配置验证可传入的最大长度。 */
+void test_NanoKV_Set_Uint8LengthLimit(void)
 {
-    uint8_t buf[1];
-    /* NKV_MAX_VALUE_LEN 是 255(uint8_t 最大值)，无法通过 uint8_t 传入 256，
-       此处验证 NKV_MAX_VALUE_LEN 本身是合法的（已由 MaxValueLength 测试覆盖） */
-    TEST_PASS();
+    uint8_t buf[UINT8_MAX] = {0};
+#if NKV_MAX_VALUE_LEN < UINT8_MAX
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_set("max", buf, sizeof(buf)));
+#else
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("max", buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
+    uint8_t len = 0;
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("max", buf, sizeof(buf), &len));
+    TEST_ASSERT_EQUAL_UINT8(UINT8_MAX, len);
+#endif
 }
 
 /* 错误码：未初始化时调用 */
@@ -403,7 +420,7 @@ void test_NanoKV_Set_BeforeInit(void)
     /* 重新 init 但不 scan，initialized 为 0 */
     nkv_flash_ops_t ops;
     build_flash_ops(&ops);
-    nkv_internal_init(&ops);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_internal_init(&ops));
     /* 不调用 nkv_scan，此时 initialized == 0 */
 
     uint32_t val = 1;
@@ -418,7 +435,7 @@ void test_NanoKV_Set_BeforeInit(void)
 void test_NanoKV_Get_ExistingKey(void)
 {
     uint32_t val = 0xDEADBEEF;
-    nkv_set("magic", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("magic", &val, sizeof(val)));
 
     uint32_t read_val = 0;
     uint8_t  len      = 0;
@@ -431,7 +448,7 @@ void test_NanoKV_Get_ExistingKey(void)
 void test_NanoKV_Get_NullOutLen(void)
 {
     uint32_t val = 55;
-    nkv_set("outlen", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("outlen", &val, sizeof(val)));
 
     uint32_t read_val = 0;
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("outlen", &read_val, sizeof(read_val), NULL));
@@ -442,12 +459,13 @@ void test_NanoKV_Get_NullOutLen(void)
 void test_NanoKV_Get_BufferSmallerThanValue(void)
 {
     uint32_t val = 0x11223344;
-    nkv_set("trunc", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("trunc", &val, sizeof(val)));
 
     uint8_t small_buf[2] = {0};
     uint8_t len          = 0;
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("trunc", small_buf, sizeof(small_buf), &len));
     TEST_ASSERT_EQUAL_UINT8(2, len);
+    TEST_ASSERT_EQUAL_MEMORY(&val, small_buf, sizeof(small_buf));
 }
 
 /* 错误码：键不存在 */
@@ -475,7 +493,7 @@ void test_NanoKV_Get_BeforeInit(void)
 {
     nkv_flash_ops_t ops;
     build_flash_ops(&ops);
-    nkv_internal_init(&ops);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_internal_init(&ops));
 
     uint32_t buf = 0;
     TEST_ASSERT_EQUAL_INT32(NKV_ERR_INVALID, nkv_get("key", &buf, sizeof(buf), NULL));
@@ -485,8 +503,8 @@ void test_NanoKV_Get_BeforeInit(void)
 void test_NanoKV_Get_AfterDelete(void)
 {
     uint32_t val = 77;
-    nkv_set("gone", &val, sizeof(val));
-    nkv_del("gone");
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("gone", &val, sizeof(val)));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_del("gone"));
 
     uint32_t buf = 0;
     TEST_ASSERT_EQUAL_INT32(NKV_ERR_NOT_FOUND, nkv_get("gone", &buf, sizeof(buf), NULL));
@@ -500,7 +518,7 @@ void test_NanoKV_Get_AfterDelete(void)
 void test_NanoKV_Del_ExistingKey(void)
 {
     uint32_t val = 1;
-    nkv_set("delme", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("delme", &val, sizeof(val)));
     TEST_ASSERT_EQUAL_UINT8(1, nkv_exists("delme"));
 
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_del("delme"));
@@ -527,7 +545,7 @@ void test_NanoKV_Del_NullKey(void)
 void test_NanoKV_Exists_KeyPresent(void)
 {
     uint32_t val = 1;
-    nkv_set("ex", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("ex", &val, sizeof(val)));
     TEST_ASSERT_EQUAL_UINT8(1, nkv_exists("ex"));
 }
 
@@ -548,7 +566,7 @@ void test_NanoKV_Exists_BeforeInit(void)
 {
     nkv_flash_ops_t ops;
     build_flash_ops(&ops);
-    nkv_internal_init(&ops);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_internal_init(&ops));
 
     TEST_ASSERT_EQUAL_UINT8(0, nkv_exists("key"));
 }
@@ -562,8 +580,8 @@ void test_NanoKV_GetUsage_BasicCheck(void)
 {
     uint32_t used = 0, total = 0;
     nkv_get_usage(&used, &total);
-    TEST_ASSERT_EQUAL_UINT32(TEST_SECTOR_SIZE * TEST_SECTOR_COUNT, total);
-    TEST_ASSERT_GREATER_THAN_UINT32(0, used); /* 至少有扇区头 */
+    TEST_ASSERT_EQUAL_UINT32(TEST_FLASH_SIZE / 2, total); /* 备用区不计入可用容量 */
+    TEST_ASSERT_EQUAL_UINT32(NKV_AREA_HDR_SIZE, used);
 }
 
 /* 写入后使用量增长 */
@@ -572,11 +590,15 @@ void test_NanoKV_GetUsage_IncreasesAfterWrite(void)
     uint32_t used_before = 0, used_after = 0, total = 0;
     nkv_get_usage(&used_before, &total);
 
-    uint32_t val = 1;
-    nkv_set("usage", &val, sizeof(val));
+    uint32_t val    = 1;
+    uint32_t writes = g_flash_write_count;
+    uint32_t erases = g_flash_erase_count;
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("usage", &val, sizeof(val)));
+    TEST_ASSERT_GREATER_THAN_UINT32(writes, g_flash_write_count);
+    TEST_ASSERT_EQUAL_UINT32(erases, g_flash_erase_count);
     nkv_get_usage(&used_after, NULL);
 
-    TEST_ASSERT_GREATER_THAN_UINT32(used_before, used_after);
+    TEST_ASSERT_EQUAL_UINT32(used_before + nkv_record_size(5, sizeof(val)), used_after);
 }
 
 /* NULL 参数安全传入 */
@@ -590,17 +612,22 @@ void test_NanoKV_GetUsage_NullParams(void)
  *  nkv_is_sector_valid 测试
  * =================================================================== */
 
-/* 格式化后第一个扇区有效 */
+/* 活动区中的所有扇区均为有效。 */
 void test_NanoKV_IsSectorValid_ActiveSector(void)
 {
-    TEST_ASSERT_EQUAL_UINT8(1, nkv_is_sector_valid(0));
+    for (uint8_t i = 0; i < TEST_SECTOR_COUNT / 2; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT8(1, nkv_is_sector_valid(i));
+    }
 }
 
-/* 未格式化的扇区无效 */
+/* 备用区不计入当前有效扇区。 */
 void test_NanoKV_IsSectorValid_BlankSector(void)
 {
-    /* 扇区 1-3 在初始化后未被使用 */
-    TEST_ASSERT_EQUAL_UINT8(0, nkv_is_sector_valid(1));
+    for (uint8_t i = TEST_SECTOR_COUNT / 2; i < TEST_SECTOR_COUNT; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT8(0, nkv_is_sector_valid(i));
+    }
 }
 
 /* ===================================================================
@@ -656,7 +683,7 @@ void test_NanoKV_GetDefault_FlashValuePriority(void)
 
     /* 手动写入与默认值不同的值 */
     uint32_t custom_val = 99;
-    nkv_set("bright", &custom_val, sizeof(custom_val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("bright", &custom_val, sizeof(custom_val)));
 
     uint32_t read_val = 0;
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get_default("bright", &read_val, sizeof(read_val), NULL));
@@ -669,7 +696,8 @@ void test_NanoKV_GetDefault_FallbackToDefault(void)
     nkv_set_defaults(s_test_defaults, TEST_DEFAULT_COUNT);
 
     /* "mode" 可能被 sync 写入了，先删除它 */
-    nkv_del("mode");
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_del("mode"));
+    TEST_ASSERT_FALSE(nkv_exists("mode"));
 
     uint8_t read_val = 0;
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get_default("mode", &read_val, sizeof(read_val), NULL));
@@ -699,13 +727,13 @@ void test_NanoKV_ResetKey_RestoresDefault(void)
 
     /* 修改值 */
     uint32_t custom = 123;
-    nkv_set("volume", &custom, sizeof(custom));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("volume", &custom, sizeof(custom)));
 
     /* 重置 */
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_reset_key("volume"));
 
     uint32_t read_val = 0;
-    nkv_get("volume", &read_val, sizeof(read_val), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("volume", &read_val, sizeof(read_val), NULL));
     TEST_ASSERT_EQUAL_UINT32(70, read_val);
 }
 
@@ -731,21 +759,21 @@ void test_NanoKV_ResetAll_RestoresAllDefaults(void)
     uint32_t v1 = 0, v2 = 0;
     uint8_t  v3 = 0;
     v1          = 111;
-    nkv_set("bright", &v1, sizeof(v1));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("bright", &v1, sizeof(v1)));
     v2 = 222;
-    nkv_set("volume", &v2, sizeof(v2));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("volume", &v2, sizeof(v2)));
     v3 = 9;
-    nkv_set("mode", &v3, sizeof(v3));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("mode", &v3, sizeof(v3)));
 
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_reset_all());
 
     uint32_t rv = 0;
-    nkv_get("bright", &rv, sizeof(rv), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("bright", &rv, sizeof(rv), NULL));
     TEST_ASSERT_EQUAL_UINT32(50, rv);
-    nkv_get("volume", &rv, sizeof(rv), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("volume", &rv, sizeof(rv), NULL));
     TEST_ASSERT_EQUAL_UINT32(70, rv);
     uint8_t rm = 0;
-    nkv_get("mode", &rm, sizeof(rm), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("mode", &rm, sizeof(rm), NULL));
     TEST_ASSERT_EQUAL_UINT8(1, rm);
 }
 
@@ -767,11 +795,12 @@ void test_NanoKV_Cache_HitAfterSet(void)
     nkv_cache_clear();
 
     uint32_t val = 42;
-    nkv_set("cached", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("cached", &val, sizeof(val)));
 
-    /* 第一次 get：缓存未命中（set 内部已更新缓存，但 get 会命中） */
+    /* set 已更新缓存，第一次 get 就应命中。 */
     uint32_t read_val = 0;
-    nkv_get("cached", &read_val, sizeof(read_val), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("cached", &read_val, sizeof(read_val), NULL));
+    TEST_ASSERT_EQUAL_UINT32(val, read_val);
 
     nkv_cache_stats_t stats;
     nkv_cache_stats(&stats);
@@ -782,8 +811,8 @@ void test_NanoKV_Cache_HitAfterSet(void)
 void test_NanoKV_Cache_ClearResetsStats(void)
 {
     uint32_t val = 1;
-    nkv_set("cc", &val, sizeof(val));
-    nkv_get("cc", &val, sizeof(val), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("cc", &val, sizeof(val)));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("cc", &val, sizeof(val), NULL));
 
     nkv_cache_clear();
 
@@ -806,8 +835,8 @@ void test_NanoKV_Cache_InvalidatedAfterDel(void)
     nkv_cache_clear();
 
     uint32_t val = 88;
-    nkv_set("deljc", &val, sizeof(val));
-    nkv_del("deljc");
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("deljc", &val, sizeof(val)));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_del("deljc"));
 
     /* 删除后 get 应返回 NOT_FOUND（即使之前缓存了） */
     uint32_t buf = 0;
@@ -831,38 +860,32 @@ void test_NanoKV_GC_InitiallyInactive(void)
 /* 手动 GC 步进：空间充足时无 GC 可做 */
 void test_NanoKV_GC_StepWhenNotNeeded(void)
 {
+    uint32_t writes = g_flash_write_count;
+    uint32_t erases = g_flash_erase_count;
     TEST_ASSERT_EQUAL_UINT8(0, nkv_gc_step(1));
+    TEST_ASSERT_EQUAL_UINT32(writes, g_flash_write_count);
+    TEST_ASSERT_EQUAL_UINT32(erases, g_flash_erase_count);
 }
 
 /* 大量写入触发 GC 后数据完整 */
 void test_NanoKV_GC_DataIntegrityAfterGC(void)
 {
-    /* 写入足够多的键值填满扇区，触发自动 GC */
-    uint32_t val;
-    char     key[8];
-    for (uint32_t i = 0; i < 200; i++)
+    /* 600 条 24 字节记录超过单个活动区的 8 KiB 容量。 */
+    char key[] = "g0";
+    for (uint32_t i = 0; i < 600; i++)
     {
-        val = i;
-        /* 使用少量键反复更新，加速填满 */
-        key[0] = 'g';
         key[1] = (char) ('0' + (i % 10));
-        key[2] = '\0';
-        nkv_set(key, &val, sizeof(val));
+        TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set_u32(key, i));
     }
+    TEST_ASSERT_GREATER_THAN_UINT32(0, nkv_get_instance()->gc_count);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
 
-    /* 验证最后写入的值 */
     for (uint32_t i = 0; i < 10; i++)
     {
-        key[0]      = 'g';
         key[1]      = (char) ('0' + i);
-        key[2]      = '\0';
         uint32_t rv = 0;
-        if (nkv_get(key, &rv, sizeof(rv), NULL) == NKV_OK)
-        {
-            /* 最后一次写入该键的值应该是 190+i */
-            uint32_t expected = 190 + i;
-            TEST_ASSERT_EQUAL_UINT32(expected, rv);
-        }
+        TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get_u32(key, &rv));
+        TEST_ASSERT_EQUAL_UINT32(590 + i, rv);
     }
 }
 
@@ -872,19 +895,19 @@ void test_NanoKV_GC_DataIntegrityAfterGC(void)
  *  掉电恢复 / 状态机测试
  * =================================================================== */
 
-/* 状态流转：ERASED → WRITING → VALID → PRE_DEL → DELETED */
+/* 独立的有效与失效标志控制读者可见的版本。 */
 void test_NanoKV_StateMachine_WriteUpdateDelete(void)
 {
-    /* 写入（ERASED → WRITING → VALID） */
+    /* 写入新记录并提交有效标志。 */
     uint32_t val = 123;
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("sm", &val, sizeof(val)));
     TEST_ASSERT_EQUAL_UINT8(1, nkv_exists("sm"));
 
-    /* 更新（旧 VALID → PRE_DEL → DELETED，新 WRITING → VALID） */
+    /* 更新时先提交新值，再标记旧记录已删除。 */
     val = 456;
     TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("sm", &val, sizeof(val)));
     uint32_t rv = 0;
-    nkv_get("sm", &rv, sizeof(rv), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("sm", &rv, sizeof(rv), NULL));
     TEST_ASSERT_EQUAL_UINT32(456, rv);
 
     /* 删除 */
@@ -896,95 +919,96 @@ void test_NanoKV_StateMachine_WriteUpdateDelete(void)
  *  第2层：Record 编解码层测试
  * =================================================================== */
 
-/* record_encode：编码后头部字段正确 */
-void test_Record_Encode_HeaderFields(void)
+/* 4 字节编程粒度下，块头为 8 字节元数据和两个独立的 4 字节标志。 */
+void test_Record_HeaderFields(void)
 {
-    uint8_t  buf[128];
-    uint32_t size = nkv_record_encode(buf, "test", 4, "\x01\x02\x03", 3);
+    nkv_instance_t* inst   = nkv_get_instance();
+    uint32_t        header = inst->write_offset;
+    uint32_t        end    = inst->data_offset;
+    uint8_t         val[]  = {1, 2, 3};
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("test", val, sizeof(val)));
 
-    nkv_entry_t* entry = (nkv_entry_t*) buf;
-    TEST_ASSERT_EQUAL_HEX16(NKV_STATE_WRITING, entry->state);
-    TEST_ASSERT_EQUAL_UINT8(4, entry->key_len);
-    TEST_ASSERT_EQUAL_UINT8(3, entry->val_len);
-    TEST_ASSERT_TRUE(size >= NKV_HEADER_SIZE + 4 + 3 + NKV_CRC_SIZE);
-    /* 对齐到 4 字节 */
-    TEST_ASSERT_EQUAL_UINT32(0, size % 4);
-}
-
-/* record_encode：键和值数据正确写入 payload */
-void test_Record_Encode_PayloadContent(void)
-{
-    uint8_t buf[128];
-    uint8_t val[3] = {0xAA, 0xBB, 0xCC};
-    nkv_record_encode(buf, "abc", 3, val, 3);
-
-    TEST_ASSERT_EQUAL_MEMORY("abc", buf + NKV_HEADER_SIZE, 3);
-    TEST_ASSERT_EQUAL_MEMORY(val, buf + NKV_HEADER_SIZE + 3, 3);
-}
-
-/* record_encode：CRC 一致性（编码后立即可由 read_value 校验通过） */
-void test_Record_Encode_CrcRoundtrip(void)
-{
-    uint8_t  buf[128];
-    uint32_t val  = 0xDEADBEEF;
-    uint32_t size = nkv_record_encode(buf, "crc", 3, &val, sizeof(val));
-
-    /* 直接写入 mock flash 的活动扇区 */
-    nkv_instance_t* inst    = nkv_get_instance();
-    uint32_t        addr    = inst->write_offset;
-    uint16_t*       state_p = (uint16_t*) buf;
-    *state_p                = NKV_STATE_VALID; /* 模拟已提交 */
-
-    memcpy(&g_flash[addr], buf, size);
-
-    /* 用 record_read_value 读回并校验 CRC */
     nkv_entry_t entry;
-    memcpy(&entry, buf, NKV_HEADER_SIZE);
-
-    uint32_t  read_val = 0;
-    uint8_t   len      = 0;
-    nkv_err_t err      = nkv_record_read_value(addr, &entry, &read_val, sizeof(read_val), &len);
-    TEST_ASSERT_EQUAL_INT32(NKV_OK, err);
-    TEST_ASSERT_EQUAL_UINT8(sizeof(val), len);
-    TEST_ASSERT_EQUAL_HEX32(0xDEADBEEF, read_val);
+    TEST_ASSERT_EQUAL_UINT32(8, sizeof(entry));
+    memcpy(&entry, g_flash + header, sizeof(entry));
+    TEST_ASSERT_EQUAL_UINT8(4, entry.key_len);
+    TEST_ASSERT_EQUAL_UINT8(3, entry.val_len);
+    TEST_ASSERT_EQUAL_UINT32(end - 12, entry.data_offset);
+    TEST_ASSERT_EQUAL_UINT32(entry.data_offset, inst->data_offset);
+    TEST_ASSERT_EQUAL_UINT32(header + 16, inst->write_offset);
+    TEST_ASSERT_EQUAL_UINT32(28, nkv_record_size(4, 3));
+    const uint8_t flags[8] = {0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
+    TEST_ASSERT_EQUAL_MEMORY(flags, g_flash + header + 8, sizeof(flags));
 }
 
-/* record_encode：val_len=0 时编码删除墓碑 */
-void test_Record_Encode_Tombstone(void)
+/* 相邻记录的数据向低地址排列，不覆盖上一条记录。 */
+void test_Record_PayloadContent(void)
 {
-    uint8_t      buf[128];
-    uint32_t     size  = nkv_record_encode(buf, "del", 3, NULL, 0);
-    nkv_entry_t* entry = (nkv_entry_t*) buf;
-
-    TEST_ASSERT_EQUAL_UINT8(0, entry->val_len);
-    TEST_ASSERT_TRUE(size >= NKV_HEADER_SIZE + 3 + NKV_CRC_SIZE);
+    nkv_instance_t* inst  = nkv_get_instance();
+    uint8_t         val[] = {0xAA, 0xBB, 0xCC};
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("abc", val, sizeof(val)));
+    uint32_t first = inst->data_offset;
+    TEST_ASSERT_EQUAL_UINT32(TEST_FLASH_SIZE / 2 - 8, first);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("xy", val, sizeof(val)));
+    TEST_ASSERT_EQUAL_UINT32(first - 8, inst->data_offset);
+    TEST_ASSERT_EQUAL_MEMORY("abc", g_flash + first, 3);
+    TEST_ASSERT_EQUAL_MEMORY(val, g_flash + first + 3, 3);
+    TEST_ASSERT_EQUAL_MEMORY("xy", g_flash + inst->data_offset, 2);
+    TEST_ASSERT_EQUAL_MEMORY(val, g_flash + inst->data_offset + 2, 3);
 }
 
-/* record_read_value：CRC 损坏时返回 NKV_ERR_CRC */
+/* 用 123456789 的 CRC16/MODBUS 标准向量检查键和值共同参与校验。 */
+void test_Record_CrcRoundtrip(void)
+{
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("123", "456789", 6));
+    uint16_t crc;
+    memcpy(&crc, g_flash + nkv_get_instance()->data_offset + 9, sizeof(crc));
+    TEST_ASSERT_EQUAL_HEX16(0x4B37, crc);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
+    uint8_t value[6], len = 0;
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("123", value, sizeof(value), &len));
+    TEST_ASSERT_EQUAL_UINT8(sizeof(value), len);
+    TEST_ASSERT_EQUAL_MEMORY("456789", value, len);
+}
+
+/* 删除先提交带键名的墓碑，再将旧块的失效标志单独置零。 */
+void test_Record_Tombstone(void)
+{
+    nkv_instance_t* inst       = nkv_get_instance();
+    uint32_t        old_header = inst->write_offset;
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set_u32("del", 42));
+    uint32_t header = inst->write_offset;
+    uint32_t data   = inst->data_offset;
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_del("del"));
+
+    nkv_entry_t entry;
+    memcpy(&entry, g_flash + header, sizeof(entry));
+    TEST_ASSERT_EQUAL_UINT8(3, entry.key_len);
+    TEST_ASSERT_EQUAL_UINT8(0, entry.val_len);
+    TEST_ASSERT_EQUAL_UINT32(24, nkv_record_size(3, 0));
+    TEST_ASSERT_EQUAL_UINT32(data - 8, entry.data_offset);
+    TEST_ASSERT_EQUAL_MEMORY("del", g_flash + entry.data_offset, 3);
+    const uint8_t old_flags[8] = {0};
+    const uint8_t new_flags[8] = {0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
+    TEST_ASSERT_EQUAL_MEMORY(old_flags, g_flash + old_header + 8, sizeof(old_flags));
+    TEST_ASSERT_EQUAL_MEMORY(new_flags, g_flash + header + 8, sizeof(new_flags));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
+    uint32_t value;
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_NOT_FOUND, nkv_get_u32("del", &value));
+}
+
 #if NKV_VERIFY_ON_READ
+/* 损坏已提交记录尾部的校验值，读取必须报告 CRC 错误。 */
 void test_Record_ReadValue_CorruptedCrc(void)
 {
-    uint8_t  buf[128];
-    uint32_t val  = 42;
-    uint32_t size = nkv_record_encode(buf, "bad", 3, &val, sizeof(val));
-
-    uint16_t* state_p = (uint16_t*) buf;
-    *state_p          = NKV_STATE_VALID;
-
-    /* 故意篡改 CRC 字段 */
-    uint32_t crc_offset = NKV_HEADER_SIZE + 3 + sizeof(val);
-    buf[crc_offset] ^= 0xFF;
-
-    nkv_instance_t* inst = nkv_get_instance();
-    uint32_t        addr = inst->write_offset;
-    memcpy(&g_flash[addr], buf, size);
-
-    nkv_entry_t entry;
-    memcpy(&entry, buf, NKV_HEADER_SIZE);
-
-    uint32_t  read_val = 0;
-    nkv_err_t err      = nkv_record_read_value(addr, &entry, &read_val, sizeof(read_val), NULL);
-    TEST_ASSERT_EQUAL_INT32(NKV_ERR_CRC, err);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set_u32("bad", 42));
+    uint32_t crc_offset = nkv_get_instance()->data_offset + 3 + sizeof(uint32_t);
+    g_flash[crc_offset] ^= 0xff;
+    #if NKV_CACHE_ENABLE
+    nkv_cache_clear();
+    #endif
+    uint32_t value;
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_CRC, nkv_get_u32("bad", &value));
 }
 #endif
 
@@ -992,30 +1016,30 @@ void test_Record_ReadValue_CorruptedCrc(void)
  *  第3层：存储管理层测试
  * =================================================================== */
 
-/* storage 层：空间耗尽时触发扇区切换 */
+/* storage 层：空间耗尽时切换到另一个区 */
 void test_Storage_SectorSwitchOnFull(void)
 {
     nkv_instance_t* inst           = nkv_get_instance();
     uint8_t         initial_sector = inst->active_sector;
-
-    /* 持续写入直到扇区切换 */
-    uint8_t val[32];
-    char    key[8];
+    uint32_t        seq            = inst->sector_seq;
+    uint8_t         val[32];
+    char            key[] = "s0";
     memset(val, 0x55, sizeof(val));
 
     for (uint32_t i = 0; i < 200; i++)
     {
-        key[0] = 's';
-        key[1] = (char) ('0' + (i / 100));
-        key[2] = (char) ('0' + ((i / 10) % 10));
-        key[3] = (char) ('0' + (i % 10));
-        key[4] = '\0';
-        if (nkv_set(key, val, sizeof(val)) != NKV_OK)
-            break;
+        key[1] = (char) ('0' + (i % 10));
+        val[0] = (uint8_t) i;
+        TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set(key, val, sizeof(val)));
     }
 
-    /* 验证扇区已切换 */
-    TEST_ASSERT_TRUE(inst->active_sector != initial_sector || inst->sector_seq > 1);
+    TEST_ASSERT_EQUAL_UINT8(initial_sector + TEST_SECTOR_COUNT / 2, inst->active_sector);
+    TEST_ASSERT_EQUAL_UINT32(seq + 1, inst->sector_seq);
+    TEST_ASSERT_EQUAL_UINT32(1, inst->gc_count);
+    for (uint8_t i = 0; i < TEST_SECTOR_COUNT; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT8(i >= TEST_SECTOR_COUNT / 2, nkv_is_sector_valid(i));
+    }
 }
 
 /* storage 层：GC 后数据仍可读 */
@@ -1038,11 +1062,14 @@ void test_Storage_GcPreservesData(void)
     memset(large, 0xBB, sizeof(large));
     for (uint32_t i = 0; i < 300; i++)
     {
-        key[0] = 'g';
-        key[1] = (char) ('0' + (i % 5));
-        key[2] = '\0';
-        nkv_set(key, large, sizeof(large));
+        key[0]   = 'g';
+        key[1]   = (char) ('0' + (i % 5));
+        key[2]   = '\0';
+        large[0] = (uint8_t) i;
+        TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set(key, large, sizeof(large)));
     }
+    TEST_ASSERT_GREATER_THAN_UINT32(0, nkv_get_instance()->gc_count);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
 
     /* 验证原始 10 个键仍可读 */
     for (uint32_t i = 0; i < 10; i++)
@@ -1063,15 +1090,17 @@ void test_Storage_AlignmentGuarantee(void)
     nkv_instance_t* inst  = nkv_get_instance();
     uint32_t        align = inst->flash.align;
 
-    /* 写入不同长度值，验证 write_offset 始终对齐 */
+    /* 块头和数据分别对齐，两者之间至少保留一个空白块头。 */
     uint8_t sizes[] = {1, 2, 3, 5, 7, 13, 31};
     for (uint32_t i = 0; i < sizeof(sizes); i++)
     {
         uint8_t val[32];
         memset(val, (uint8_t) i, sizes[i]);
         char key[4] = {'a', (char) ('0' + i), '\0', '\0'};
-        nkv_set(key, val, sizes[i]);
+        TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set(key, val, sizes[i]));
         TEST_ASSERT_EQUAL_UINT32(0, inst->write_offset % align);
+        TEST_ASSERT_EQUAL_UINT32(0, inst->data_offset % align);
+        TEST_ASSERT_TRUE(inst->write_offset + 16 <= inst->data_offset);
     }
 }
 
@@ -1080,16 +1109,17 @@ void test_Storage_TwoPhaseCommitSafety(void)
 {
     /* 写入一个值 */
     uint32_t val = 999;
-    nkv_set("safe", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("safe", &val, sizeof(val)));
 
-    /* 模拟掉电：在第 1 次写入时失败（写入 WRITING 状态的记录时） */
+    /* 模拟写入块头时掉电。 */
     g_flash_write_fail_at = 1;
-    uint32_t  val2        = 888;
-    nkv_err_t err         = nkv_set("safe", &val2, sizeof(val2));
+    uint32_t val2         = 888;
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_FLASH, nkv_set("safe", &val2, sizeof(val2)));
+    TEST_ASSERT_EQUAL_INT32(-1, g_flash_write_fail_at);
     flash_fault_reset();
 
     /* 掉电后重启 */
-    reinit_nkv();
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
 
     /* 原始值应仍然有效 */
     uint32_t rv = 0;
@@ -1100,20 +1130,14 @@ void test_Storage_TwoPhaseCommitSafety(void)
 /* Flash 写入失败时返回错误 */
 void test_NanoKV_FlashWriteFail_ReturnsError(void)
 {
-    g_flash_write_fail_at = 2; /* 第 2 次写入时失败 */
+    g_flash_write_fail_at = 3; /* 头和数据已写入，提交有效标志失败。 */
 
-    uint32_t  val = 1;
-    nkv_err_t err = nkv_set("fail", &val, sizeof(val));
-    /* 写入过程中某步可能失败 */
-    if (err != NKV_OK)
-    {
-        TEST_ASSERT_EQUAL_INT32(NKV_ERR_FLASH, err);
-    }
-    else
-    {
-        TEST_PASS(); /* 如果第 2 次写入不在关键路径，则 set 可能仍成功 */
-    }
+    uint32_t val = 1;
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_FLASH, nkv_set("fail", &val, sizeof(val)));
+    TEST_ASSERT_EQUAL_INT32(-1, g_flash_write_fail_at);
     flash_fault_reset();
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
+    TEST_ASSERT_EQUAL_INT32(NKV_ERR_NOT_FOUND, nkv_get_u32("fail", &val));
 }
 
 /* ===================================================================
@@ -1139,22 +1163,22 @@ void test_NanoKV_GetInstance_Initialized(void)
 void test_NanoKV_Integration_WriteRebootUpdateReboot(void)
 {
     uint32_t val = 100;
-    nkv_set("persist", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("persist", &val, sizeof(val)));
 
     /* 第一次"重启" */
-    reinit_nkv();
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
     uint32_t rv = 0;
-    nkv_get("persist", &rv, sizeof(rv), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("persist", &rv, sizeof(rv), NULL));
     TEST_ASSERT_EQUAL_UINT32(100, rv);
 
     /* 更新 */
     val = 200;
-    nkv_set("persist", &val, sizeof(val));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("persist", &val, sizeof(val)));
 
     /* 第二次"重启" */
-    reinit_nkv();
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, reinit_nkv());
     rv = 0;
-    nkv_get("persist", &rv, sizeof(rv), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("persist", &rv, sizeof(rv), NULL));
     TEST_ASSERT_EQUAL_UINT32(200, rv);
 }
 
@@ -1163,35 +1187,35 @@ void test_NanoKV_Integration_MixedDataTypes(void)
 {
     /* uint8_t */
     uint8_t u8 = 0xFF;
-    nkv_set("u8", &u8, sizeof(u8));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("u8", &u8, sizeof(u8)));
 
     /* uint16_t */
     uint16_t u16 = 0x1234;
-    nkv_set("u16", &u16, sizeof(u16));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("u16", &u16, sizeof(u16)));
 
     /* uint32_t */
     uint32_t u32 = 0xAABBCCDD;
-    nkv_set("u32", &u32, sizeof(u32));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("u32", &u32, sizeof(u32)));
 
     /* 数组 */
     uint8_t arr[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    nkv_set("arr", arr, sizeof(arr));
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_set("arr", arr, sizeof(arr)));
 
     /* 逐一读取验证 */
     uint8_t rv8 = 0;
-    nkv_get("u8", &rv8, sizeof(rv8), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("u8", &rv8, sizeof(rv8), NULL));
     TEST_ASSERT_EQUAL_UINT8(0xFF, rv8);
 
     uint16_t rv16 = 0;
-    nkv_get("u16", &rv16, sizeof(rv16), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("u16", &rv16, sizeof(rv16), NULL));
     TEST_ASSERT_EQUAL_HEX16(0x1234, rv16);
 
     uint32_t rv32 = 0;
-    nkv_get("u32", &rv32, sizeof(rv32), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("u32", &rv32, sizeof(rv32), NULL));
     TEST_ASSERT_EQUAL_HEX32(0xAABBCCDD, rv32);
 
     uint8_t rv_arr[8] = {0};
-    nkv_get("arr", rv_arr, sizeof(rv_arr), NULL);
+    TEST_ASSERT_EQUAL_INT32(NKV_OK, nkv_get("arr", rv_arr, sizeof(rv_arr), NULL));
     TEST_ASSERT_EQUAL_UINT8_ARRAY(arr, rv_arr, 8);
 }
 
@@ -1211,6 +1235,7 @@ int main(void)
     RUN_TEST(test_NanoKV_InternalInit_NullEraseCallback);
     RUN_TEST(test_NanoKV_InternalInit_SectorCountTooSmall);
     RUN_TEST(test_NanoKV_InternalInit_SectorCountTooLarge);
+    RUN_TEST(test_NanoKV_InternalInit_OddSectorCount);
     RUN_TEST(test_NanoKV_InternalInit_AlignZero);
     RUN_TEST(test_NanoKV_InternalInit_AlignNotPowerOfTwo);
     RUN_TEST(test_NanoKV_InternalInit_AlignTooLarge);
@@ -1235,7 +1260,7 @@ int main(void)
     RUN_TEST(test_NanoKV_Set_KeyTooLong);
     RUN_TEST(test_NanoKV_Set_NullKey);
     RUN_TEST(test_NanoKV_Set_NullValueWithNonZeroLen);
-    RUN_TEST(test_NanoKV_Set_ValueLenExceedsMax);
+    RUN_TEST(test_NanoKV_Set_Uint8LengthLimit);
     RUN_TEST(test_NanoKV_Set_BeforeInit);
 
     /* --- nkv_get --- */
@@ -1302,10 +1327,10 @@ int main(void)
     RUN_TEST(test_NanoKV_StateMachine_WriteUpdateDelete);
 
     /* --- 第2层：Record 编解码层 --- */
-    RUN_TEST(test_Record_Encode_HeaderFields);
-    RUN_TEST(test_Record_Encode_PayloadContent);
-    RUN_TEST(test_Record_Encode_CrcRoundtrip);
-    RUN_TEST(test_Record_Encode_Tombstone);
+    RUN_TEST(test_Record_HeaderFields);
+    RUN_TEST(test_Record_PayloadContent);
+    RUN_TEST(test_Record_CrcRoundtrip);
+    RUN_TEST(test_Record_Tombstone);
 #if NKV_VERIFY_ON_READ
     RUN_TEST(test_Record_ReadValue_CorruptedCrc);
 #endif

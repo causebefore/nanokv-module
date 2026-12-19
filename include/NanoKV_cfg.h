@@ -11,33 +11,69 @@
 #define NKV_MAX_KEY_LEN   16  /* 最大键名长度(字节)，建议8-16 */
 #define NKV_MAX_VALUE_LEN 255 /* 最大值长度(字节)，受限于uint8_t */
 
-/* 遍历配置 */
-#define NKV_FOREACH_MAX_KEYS 64 /* nkv_foreach 最大追踪键数量 */
-
 /* 版本自动更新配置 */
 #define NKV_SETTING_VER 1 /* 配置版本号，增加新默认参数时需递增此值 */
 
-/* 缓存配置 */
-#define NKV_CACHE_ENABLE 1 /* 启用LFU缓存：0=禁用, 1=启用 */
-#define NKV_CACHE_SIZE   4 /* 缓存条目数量 */
+/* 完整地址表，另留一个槽给内部版本键。表满后新增用户键返回 NKV_ERR_INDEX_FULL。 */
+#ifndef NKV_INDEX_SIZE
+    #define NKV_INDEX_SIZE 64
+#endif
 
-/* 增量GC配置 */
-#define NKV_INCREMENTAL_GC       1  /* 启用增量GC：0=禁用(全量GC), 1=启用 */
-#define NKV_GC_ENTRIES_PER_WRITE 2  /* 每次写入后迁移的条目数，建议1-4 */
-#define NKV_GC_THRESHOLD_PERCENT 70 /* GC触发阈值(使用率%)，建议60-80 */
+/* LFU 可选，只有频繁重复读少量热点值才需要额外缓存。 */
+#ifndef NKV_CACHE_ENABLE
+    #define NKV_CACHE_ENABLE 0
+#endif
+#define NKV_CACHE_SIZE 4
 
-/* 可靠性增强配置 */
-#define NKV_VERIFY_ON_READ      1 /* 读取时CRC校验：0=禁用, 1=启用 */
-#define NKV_CLEAN_DIRTY_ON_BOOT 1 /* 启动时清理WRITING状态的脏数据：0=禁用, 1=启用 */
-#define NKV_SKIP_UNCHANGED      1 /* 值未变化时跳过写入：0=禁用, 1=启用 */
+/* 手动分步回收和可选的单任务异步写入 */
+#ifndef NKV_INCREMENTAL_GC
+    #define NKV_INCREMENTAL_GC 1
+#endif
+#ifndef NKV_ASYNC_ENABLE
+    #define NKV_ASYNC_ENABLE 0
+#endif
+#ifndef NKV_JOB_CALLBACK_ENABLE
+    #define NKV_JOB_CALLBACK_ENABLE 0 /* 异步请求及显式 GC 完成后统一通知 */
+#endif
+#ifndef NKV_IMMEDIATE_ENABLE
+    #define NKV_IMMEDIATE_ENABLE 0
+#endif
+#ifndef NKV_IMMEDIATE_RESERVE
+    #define NKV_IMMEDIATE_RESERVE 68
+#endif
+#ifndef NKV_IMMEDIATE_MAX_VALUE
+    #define NKV_IMMEDIATE_MAX_VALUE 32
+#endif
+
+/* 可靠性配置 */
+#ifndef NKV_VERIFY_ON_WRITE
+    #define NKV_VERIFY_ON_WRITE 0 /* 普通和紧急追加逐次回读，与 GC 共用校验缓冲区 */
+#endif
+#ifndef NKV_VERIFY_ON_GC
+    #define NKV_VERIFY_ON_GC 1 /* 逐次回读目标区的写入内容，含整区提交标志 */
+#endif
+#ifndef NKV_ISOLATE_CORRUPT
+    #define NKV_ISOLATE_CORRUPT 1 /* 可识别键名时保留损坏值及原 CRC，其余键继续迁移 */
+#endif
+#ifndef NKV_VERIFY_ON_READ
+    #define NKV_VERIFY_ON_READ 1
+#endif
+#ifndef NKV_SKIP_UNCHANGED
+    #define NKV_SKIP_UNCHANGED 1
+#endif
 
 /* 命名空间配置 */
-#define NKV_NS_ENABLE    1   /* 启用命名空间：0=禁用, 1=启用 */
-#define NKV_NS_SEPARATOR ':' /* 命名空间分隔符 */
-#define NKV_NS_MAX_LEN   8   /* 命名空间最大长度 */
+#ifndef NKV_NS_ENABLE
+    #define NKV_NS_ENABLE 1
+#endif
+#define NKV_NS_SEPARATOR    ':' /* 命名空间分隔符 */
+#define NKV_NS_MAX_LEN      8   /* 命名空间最大长度 */
+#define NKV_NS_DELETE_BATCH 4   /* 分批删除时暂存的键名数 */
 
 /* 打印调试配置 */
-#define NKV_DEBUG_ENABLE 1
+#ifndef NKV_DEBUG_ENABLE
+    #define NKV_DEBUG_ENABLE 1
+#endif
 
 #if NKV_DEBUG_ENABLE
     #include <stdio.h>
