@@ -1,0 +1,41 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH || $CI_COMMIT_TAG'
+
+default:
+  image: debian:bookworm-slim
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends cmake ninja-build $PACKAGES
+
+host:
+  variables:
+    GIT_SUBMODULE_STRATEGY: normal
+    PACKAGES: git ca-certificates clang libclang-rt-dev
+  script:
+    - bash tests/ci_host.sh
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - build/normal/*.log
+      - build/sanitized/*.log
+      - build/check/ctest.xml
+    reports:
+      junit: build/check/ctest.xml
+
+arm:
+  variables:
+    PACKAGES: gcc-arm-none-eabi libnewlib-arm-none-eabi
+  script:
+    - bash tests/arm_link.sh
+  artifacts:
+    expire_in: 7 days
+    paths:
+      - build/arm/storage.elf
+      - build/arm/storage.map
+      - build/arm/attributes.txt
+      - build/arm/symbols.txt

@@ -22,7 +22,7 @@ NanoLog 是配套的环形缓冲区追加日志模块，适用于 MCU Flash 上�
 - **环形缓冲区**：基于扇区的环形追加写入，空间满时 FIFO 淘汰最旧扇区。
 - **日志级别**：支持 DEBUG / INFO / WARN / ERROR 四级日志。
 - **CRC16 校验**：每条日志条目附带 CRC16 完整性校验。
-- **掉电安全**：两阶段提交（WRITING → VALID），异常掉电不损坏已有数据。
+- **写入恢复**：两阶段提交（WRITING → VALID）。已验证的中断场景与限制见[掉电恢复测试报告](docs/power-loss-recovery.md)。
 - **迭代器**：按时间顺序（旧→新）遍历所有有效日志条目。
 - **零动态分配**：全静态分配，适合资源受限的 MCU 环境。
 
@@ -86,6 +86,21 @@ ctest --test-dir build/debug --output-on-failure
 ```
 
 默认构建基础、存储故障、挂载、任务、日志、Unity 和共享分区测试。`NKV_TEST_MATRIX=ON` 补齐 GC、LFU 和命名空间的八种开关组合，其中 `101` 由默认基础测试覆盖。`-DNKV_TEST_UNITY=OFF` 可跳过 Unity 和共享分区测试，`-DBUILD_TESTING=OFF` 仅编译库。CMake 使用当前检出的 Unity 源码。多种平台布局和可选回调的完整回归使用上面的 Bash 脚本。
+
+### 持续集成和 ARM 链接
+
+[GitHub Actions](.github/workflows/ci.yml) 和 [GitLab CI](.gitlab-ci.yml) 在推送和合并请求时执行相同的两项检查。可在仓库根目录分别复现。
+
+```bash
+git submodule update --init -- Unity
+bash tests/ci_host.sh
+bash tests/arm_link.sh
+```
+
+- `host` 需要 Bash、Clang、CMake 3.21 以上和 Ninja。普通回归与 ASan/UBSan 各跑 25 个程序，日志分别放在 `build/normal/`、`build/sanitized/`。CTest 矩阵输出 `build/check/ctest.xml`。故障点、重启结果及日志索引见[掉电恢复测试报告](docs/power-loss-recovery.md)。
+- `arm` 需要 CMake、Ninja 和 Arm GNU Toolchain（含 newlib-nano、rdimon 和 binutils）。用 Cortex-M4 Thumb 指令集把两个库和默认平台入口链接成 `build/arm/storage.elf`，检查架构及关键符号。链接脚本将应用限制在前 512 KiB Flash 和 128 KiB SRAM。ELF 只用于链接验证，缺少板级启动和实际 Flash 驱动，不能直接烧录。
+
+两端保留测试日志、JUnit 报告、ELF、链接映射和符号信息 7 天。原有 `bash tests/run_tests.sh` 仍默认写入 `build/tests/`。
 
 ## MCU 验证建议
 

@@ -4,11 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 compiler=${CC:-clang}
-out=build/tests
+out=${NKV_TEST_OUT:-build/tests}
 mkdir -p "$out"
 flags=(-std=c11 -O2 -Wall -Wextra -Werror -Iinclude)
 if [[ ${SANITIZE:-0} == 1 ]]; then
-    flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    flags+=(-O1 -g "-fsanitize=address,undefined" -fno-sanitize-recover=all -fno-omit-frame-pointer)
 fi
 
 # 使用主仓库记录的版本，避免本机另一个 Unity 检出改变结果或被覆盖。
